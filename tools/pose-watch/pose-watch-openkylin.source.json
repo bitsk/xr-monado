@@ -10,8 +10,8 @@
   },
   "patch": {
     "path": "pose-watch-current.patch",
-    "sha256": "f12d8dca81dddedfa6c2ef2c1ae858ece25700e22809479f3f8c64a58732b16b",
-    "patched_source_sha256": "02cb340cc4a5e5dc79823f401961716f969af60c27205cd8def7bc927647f123"
+    "sha256": "43ea1932ffd1d2ea3f63c0a302eb6c3df17e3096d383e285c4cb26ac0043aa7c",
+    "patched_source_sha256": "b3eeb1ed055695d120252530262f3252b5b4ca0702d92d78be9225f7da595fd9"
   },
   "compiler_template": {
     "input_argument": "--compiler-manifest",

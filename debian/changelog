@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr31) unstable; urgency=medium
+
+  * Format continuous pose samples only during diagnostic recording.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 11:08:59 +0800
+
 monado-xr (25.0.0+xr30) unstable; urgency=medium
 
   * Keep the stereo camera reader asleep when creating an opaque session.
