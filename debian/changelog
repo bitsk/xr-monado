@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr30) unstable; urgency=medium
+
+  * Keep the stereo camera reader asleep when creating an opaque session.
+
+ -- bits <bigbits@hackx.cc>  Sun, 29 Nov 2026 08:04:12 +0800
+
 monado-xr (25.0.0+xr25) unstable; urgency=medium
 
   * Interpolate the camera view transform and unpack adjacent RAW10 pixels

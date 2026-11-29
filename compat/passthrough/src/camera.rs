@@ -476,7 +476,8 @@ impl Passthrough {
             _calibration: calibration,
             latest: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
-            visible: Arc::new(AtomicBool::new(true)),
+            // Only a submitted alpha-blend frame may request the camera streams.
+            visible: Arc::new(AtomicBool::new(false)),
             worker: None,
             received: [0; 2],
             initialized: false,
