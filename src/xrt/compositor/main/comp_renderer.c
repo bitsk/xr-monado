@@ -125,7 +125,7 @@ struct render_slot
 	enum render_slot_state state;
 	VkResult result;
 	int64_t frame_id, submit_ns, complete_ns;
-	uint64_t start_ns, acquired_ns, dispatched_ns, presented_ns, end_ns, reuse_wait_ns;
+	uint64_t start_ns, acquired_ns, dispatched_ns, presented_ns, end_ns, reuse_wait_ns, wsi_wait_ns;
 	uint32_t depth;
 };
 
@@ -481,8 +481,8 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 		}
 		if (timing) {
 			fprintf(stderr, "A081_COMP_SLOT frame=%" PRIi64 " slot=%u slots=%u outstanding=%u submit_ns=%" PRIi64
-			        " complete_ns=%" PRIi64 " reuse_wait_ns=%" PRIu64 "\n",
-			        slot->frame_id, index, r->slot_count, slot->depth, slot->submit_ns, slot->complete_ns, slot->reuse_wait_ns);
+			        " complete_ns=%" PRIi64 " reuse_wait_ns=%" PRIu64 " wsi_wait_ns=%" PRIu64 "\n",
+			        slot->frame_id, index, r->slot_count, slot->depth, slot->submit_ns, slot->complete_ns, slot->reuse_wait_ns, slot->wsi_wait_ns);
 			fprintf(stderr, "A081_COMP_TIMING frame=%" PRIi64 " mono_start_ns=%" PRIu64
 			        " acquire_update_ns=%" PRIu64 " dispatch_ns=%" PRIu64 " present_call_ns=%" PRIu64
 			        " frame_fence_ns=%" PRIu64 " finish_query_ns=%" PRIu64 " wait_present_ns=0 total_ns=%" PRIu64
@@ -798,7 +798,7 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	slot->submit_ns = os_monotonic_get_ns();
 	ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &builder.submit_info, slot->fence);
 	vk_queue_unlock(vk->main_queue);
-	comp_target_mark_submit_begin(ct, frame_id, slot->submit_ns);
+	comp_target_mark_submit_begin(ct, frame_id, slot->submit_ns, slot->reuse_wait_ns + slot->wsi_wait_ns);
 
 	// We have now completed the submit, even if we failed.
 	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
@@ -825,7 +825,7 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 }
 
 static VkResult
-renderer_acquire_swapchain_image(struct comp_renderer *r, uint64_t *wait_ns)
+renderer_acquire_swapchain_image(struct comp_renderer *r, uint64_t *wait_ns, uint64_t *wsi_wait_ns)
 {
 	COMP_TRACE_MARKER();
 
@@ -840,12 +840,12 @@ renderer_acquire_swapchain_image(struct comp_renderer *r, uint64_t *wait_ns)
 	}
 	ret = retire_frames(r, false, wait_ns);
 	VK_CHK_AND_RET(ret, "retire_frames");
-	ret = comp_target_acquire(r->c->target, r->next_slot, &buffer_index);
+	ret = comp_target_acquire(r->c->target, r->next_slot, &buffer_index, wsi_wait_ns);
 	if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
 		if (!renderer_ensure_images_and_renderings(r, true)) {
 			return VK_ERROR_INITIALIZATION_FAILED;
 		}
-		ret = comp_target_acquire(r->c->target, r->next_slot, &buffer_index);
+		ret = comp_target_acquire(r->c->target, r->next_slot, &buffer_index, wsi_wait_ns);
 	}
 	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
 		return ret;
@@ -1072,7 +1072,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	// Opt-in observation only: do not change submission, waits or pacing.
 	const bool timing = debug_get_bool_option_a081_frame_timing();
 	uint64_t start_ns = timing ? os_monotonic_get_ns() : 0;
-	uint64_t wait_ns = 0;
+	uint64_t wait_ns = 0, wsi_wait_ns = 0;
 
 	// Check that we don't have any bad data.
 	assert(!comp_frame_is_invalid_locked(&c->frame.waited));
@@ -1088,7 +1088,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	if (!comp_target_check_ready(r->c->target)) {
 		// Need to emulate rendering for the timing.
 		//! @todo This should be discard.
-		comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+		comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns(), 0);
 		comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
 
 		// Clear the rendering frame.
@@ -1105,7 +1105,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 
 	if (r->acquired_buffer < 0) {
-		VkResult ret = renderer_acquire_swapchain_image(r, &wait_ns);
+		VkResult ret = renderer_acquire_swapchain_image(r, &wait_ns, &wsi_wait_ns);
 		if (ret != VK_SUCCESS) {
 			VK_ERROR(vk, "comp_target_acquire: %s", vk_result_string(ret));
 			goto frame_failed;
@@ -1121,6 +1121,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	struct render_slot *slot = &r->slots[r->next_slot];
 	c->nr.frame = &slot->resources;
 	slot->reuse_wait_ns = wait_ns;
+	slot->wsi_wait_ns = wsi_wait_ns;
 	slot->start_ns = start_ns;
 	if (timing) slot->acquired_ns = os_monotonic_get_ns();
 

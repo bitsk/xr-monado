@@ -321,7 +321,8 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 		;
 
 	uint32_t current;
-	VkResult ret = comp_target_acquire(&w->base.base, 0, &current);
+	uint64_t wait_ns = 0;
+	VkResult ret = comp_target_acquire(&w->base.base, 0, &current, &wait_ns);
 	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
 		return ret;
 	}

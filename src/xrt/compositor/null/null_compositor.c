@@ -416,7 +416,7 @@ null_compositor_mark_frame(struct xrt_compositor *xc,
 
 	switch (point) {
 	case XRT_COMPOSITOR_FRAME_POINT_WOKE:
-		u_pc_mark_point(c->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns, 0);
 		return XRT_SUCCESS;
 	default: assert(false);
 	}
@@ -500,16 +500,16 @@ null_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle
 	// When we begin rendering.
 	{
 		int64_t now_ns = os_monotonic_get_ns();
-		u_pc_mark_point(c->upc, U_TIMING_POINT_BEGIN, frame_id, now_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_BEGIN, frame_id, now_ns, 0);
 	}
 
 	// When we are submitting to the GPU.
 	{
 		int64_t now_ns = os_monotonic_get_ns();
-		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, now_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, now_ns, 0);
 
 		now_ns = os_monotonic_get_ns();
-		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_END, frame_id, now_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_END, frame_id, now_ns, 0);
 	}
 
 	// Now is a good point to garbage collect.

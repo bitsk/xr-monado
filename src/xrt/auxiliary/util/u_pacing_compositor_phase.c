@@ -364,7 +364,8 @@ pc_predict(struct u_pacing_compositor *upc,
 }
 
 static void
-pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns)
+pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns,
+              int64_t image_wait_ns)
 {
 	struct phase_timing *ft = phase_timing(upc);
 	struct frame *f = get_frame_or_null(ft, frame_id);
@@ -380,7 +381,10 @@ pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_
 	case U_TIMING_POINT_BEGIN: f->when_began_ns = when_ns; break;
 	case U_TIMING_POINT_SUBMIT_BEGIN:
 		f->when_submit_began_ns = when_ns;
-		ft->cpu_budget_ns = update_budget(ft->cpu_budget_ns, when_ns - f->when_woke_ns, ft->frame_period_ns);
+		// Swapchain availability is backpressure from past frames, not CPU work for the next frame.
+		int64_t cpu_work_ns = when_ns - f->when_woke_ns - image_wait_ns;
+		assert(cpu_work_ns >= 0);
+		ft->cpu_budget_ns = update_budget(ft->cpu_budget_ns, cpu_work_ns, ft->frame_period_ns);
 		break;
 	case U_TIMING_POINT_SUBMIT_END:
 		f->when_submit_end_ns = when_ns;

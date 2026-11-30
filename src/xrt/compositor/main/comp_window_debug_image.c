@@ -182,7 +182,7 @@ target_has_images(struct comp_target *ct)
 }
 
 static VkResult
-target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index)
+target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index, uint64_t *wait_ns)
 {
 	struct debug_image_target *dit = (struct debug_image_target *)ct;
 
@@ -274,22 +274,23 @@ target_calc_frame_pacing(struct comp_target *ct,
 }
 
 static void
-target_mark_timing_point(struct comp_target *ct, enum comp_target_timing_point point, int64_t frame_id, int64_t when_ns)
+target_mark_timing_point(struct comp_target *ct, enum comp_target_timing_point point, int64_t frame_id, int64_t when_ns,
+                        int64_t image_wait_ns)
 {
 	struct debug_image_target *dit = (struct debug_image_target *)ct;
 
 	switch (point) {
 	case COMP_TARGET_TIMING_POINT_WAKE_UP:
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_BEGIN: //
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_BEGIN, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_BEGIN, frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN:
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_END:
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_END, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_END, frame_id, when_ns, image_wait_ns);
 		break;
 	default: assert(false);
 	}

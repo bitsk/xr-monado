@@ -102,13 +102,15 @@ struct u_pacing_compositor
 	 * @param[in] point    The point to record for a frame.
 	 * @param[in] frame_id The frame ID to record for.
 	 * @param[in] when_ns  The timestamp of the event.
+	 * @param[in] image_wait_ns  Time blocked obtaining render or display images before SUBMIT_BEGIN, otherwise zero.
 	 *
 	 * @see @ref frame-pacing.
 	 */
 	void (*mark_point)(struct u_pacing_compositor *upc,
 	                   enum u_timing_point point,
 	                   int64_t frame_id,
-	                   int64_t when_ns);
+	                   int64_t when_ns,
+	                   int64_t image_wait_ns);
 
 	/*!
 	 * Provide frame timing information about a delivered frame.
@@ -242,9 +244,9 @@ u_pc_predict(struct u_pacing_compositor *upc,
  * @ingroup aux_pacing
  */
 static inline void
-u_pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns)
+u_pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns, int64_t image_wait_ns)
 {
-	upc->mark_point(upc, point, frame_id, when_ns);
+	upc->mark_point(upc, point, frame_id, when_ns, image_wait_ns);
 }
 
 /*!

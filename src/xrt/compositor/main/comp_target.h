@@ -214,14 +214,14 @@ struct comp_target
 	bool (*has_images)(struct comp_target *ct);
 
 	/*!
-	 * Acquire the next image for rendering.
+	 * Acquire the next image for rendering, adding its display wait to @p wait_ns.
 	 *
 	 * If @ref comp_target_semaphores::present_complete is not null,
 	 * your use of this image should wait on it..
 	 *
 	 * @pre @ref has_images() returns true
 	 */
-	VkResult (*acquire)(struct comp_target *ct, uint32_t slot, uint32_t *out_index);
+	VkResult (*acquire)(struct comp_target *ct, uint32_t slot, uint32_t *out_index, uint64_t *wait_ns);
 
 	/*!
 	 * Present the image at index to the screen.
@@ -282,7 +282,8 @@ struct comp_target
 	void (*mark_timing_point)(struct comp_target *ct,
 	                          enum comp_target_timing_point point,
 	                          int64_t frame_id,
-	                          int64_t when_ns);
+	                          int64_t when_ns,
+	                          int64_t image_wait_ns);
 
 	/*!
 	 * Update timing information for this target, this function should be
@@ -450,11 +451,11 @@ comp_target_has_images(struct comp_target *ct)
  * @ingroup comp_main
  */
 static inline VkResult
-comp_target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index)
+comp_target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index, uint64_t *wait_ns)
 {
 	COMP_TRACE_MARKER();
 
-	return ct->acquire(ct, slot, out_index);
+	return ct->acquire(ct, slot, out_index, wait_ns);
 }
 
 /*!
@@ -552,7 +553,7 @@ comp_target_mark_wake_up(struct comp_target *ct, int64_t frame_id, int64_t when_
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_WAKE_UP, frame_id, when_woke_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_WAKE_UP, frame_id, when_woke_ns, 0);
 }
 
 /*!
@@ -567,7 +568,7 @@ comp_target_mark_begin(struct comp_target *ct, int64_t frame_id, int64_t when_be
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_BEGIN, frame_id, when_began_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_BEGIN, frame_id, when_began_ns, 0);
 }
 
 /*!
@@ -578,11 +579,11 @@ comp_target_mark_begin(struct comp_target *ct, int64_t frame_id, int64_t when_be
  * @ingroup comp_main
  */
 static inline void
-comp_target_mark_submit_begin(struct comp_target *ct, int64_t frame_id, int64_t when_submit_began_ns)
+comp_target_mark_submit_begin(struct comp_target *ct, int64_t frame_id, int64_t when_submit_began_ns, int64_t image_wait_ns)
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_submit_began_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_submit_began_ns, image_wait_ns);
 }
 
 /*!
@@ -597,7 +598,7 @@ comp_target_mark_submit_end(struct comp_target *ct, int64_t frame_id, int64_t wh
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_END, frame_id, when_submit_end_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_END, frame_id, when_submit_end_ns, 0);
 }
 
 /*!

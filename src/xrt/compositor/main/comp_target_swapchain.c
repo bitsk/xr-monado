@@ -762,7 +762,7 @@ comp_target_swapchain_has_images(struct comp_target *ct)
 }
 
 static VkResult
-comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t slot, uint32_t *out_index)
+comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t slot, uint32_t *out_index, uint64_t *wait_ns)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 	struct vk_bundle *vk = get_vk(cts);
@@ -775,14 +775,18 @@ comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t slot, 
 	// The acquire fence tracks WSI's use of the synchronization objects, including a prefetched final image.
 	struct comp_wsi_acquire *acquire = &cts->swapchain.acquires[slot];
 	if (acquire->pending) {
+		uint64_t before = os_monotonic_get_ns();
 		VkResult ret = vk->vkWaitForFences(vk->device, 1, &acquire->fence, VK_TRUE, UINT64_MAX);
+		*wait_ns += os_monotonic_get_ns() - before;
 		VK_CHK_AND_RET(ret, "vkWaitForFences(acquire)");
 		ret = vk->vkResetFences(vk->device, 1, &acquire->fence);
 		VK_CHK_AND_RET(ret, "vkResetFences(acquire)");
 		acquire->pending = false;
 	}
+	uint64_t before = os_monotonic_get_ns();
 	VkResult ret = vk->vkAcquireNextImageKHR(vk->device, cts->swapchain.handle, UINT64_MAX,
 	                                         acquire->semaphore, acquire->fence, out_index);
+	*wait_ns += os_monotonic_get_ns() - before;
 	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
 		acquire->pending = true;
 		ct->semaphores.present_complete = acquire->semaphore;
@@ -991,23 +995,24 @@ static void
 comp_target_swapchain_mark_timing_point(struct comp_target *ct,
                                         enum comp_target_timing_point point,
                                         int64_t frame_id,
-                                        int64_t when_ns)
+                                        int64_t when_ns,
+                                        int64_t image_wait_ns)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 	assert(frame_id == cts->current_frame_id);
 
 	switch (point) {
 	case COMP_TARGET_TIMING_POINT_WAKE_UP:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_WAKE_UP, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_WAKE_UP, cts->current_frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_BEGIN:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_BEGIN, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_BEGIN, cts->current_frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_BEGIN, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_BEGIN, cts->current_frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_END:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_END, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_END, cts->current_frame_id, when_ns, image_wait_ns);
 		break;
 	default: assert(false);
 	}

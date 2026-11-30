@@ -153,21 +153,21 @@ doFrame(SimulatedDisplayTimingQueue &display_timing_queue,
 	clock.advance_to(wake_time_ns);
 	clock.advance(wake_delay);
 	processDisplayTimingQueue(display_timing_queue, clock.now(), upc);
-	u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now(), 0);
 
 	// begin (after delay)
 	clock.advance(begin_delay);
 	processDisplayTimingQueue(display_timing_queue, clock.now(), upc);
-	u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now(), 0);
 
 	// spend cpu time drawing
 	clock.advance(draw_delay);
-	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now(), 0);
 
 	// spend cpu time before submit
 	clock.advance(submit_delay);
 	processDisplayTimingQueue(display_timing_queue, clock.now(), upc);
-	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now(), 0);
 
 	// spend gpu time before present
 	clock.advance(gpu_time_after_submit);
@@ -222,19 +222,19 @@ TEST_CASE("u_pacing_compositor_display_timing")
 		// We have a 16ms period
 		// wake promptly
 		clock.advance(wakeDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now(), 0);
 
 		// start promptly
 		clock.advance(shortBeginDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend cpu time drawing
 		clock.advance(shortDrawDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend a little cpu time submitting the work to the GPU
 		clock.advance(shortSubmitDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now(), 0);
 
 		// spend time in gpu rendering until present
 		clock.advance(shortGpuTime);
@@ -282,19 +282,19 @@ TEST_CASE("u_pacing_compositor_display_timing")
 		// We have a 16ms period
 		// wake promptly
 		clock.advance(wakeDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now(), 0);
 
 		// waste time before beginframe
 		clock.advance(longBeginDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend cpu time drawing
 		clock.advance(longDrawDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend a little cpu time submitting the work to the GPU
 		clock.advance(shortSubmitDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now(), 0);
 
 		// spend time in gpu rendering until present
 		clock.advance(longGpuTime);
@@ -454,5 +454,21 @@ TEST_CASE("Display phase pacer follows completed GPU work and reports missed ref
 	auto second = predict(first.wake_up_time_ns + period);
 	CHECK(second.predicted_display_period_ns == period);
 	CHECK(second.desired_present_time_ns - first.desired_present_time_ns == period);
+
+	// Returning from a blocked acquisition changes wall time but does not make CPU recording slower.
+	auto lead_after_acquiring = [&](int64_t blocked) {
+		upc->begin_session(upc);
+		auto frame = predict(resumed);
+		const int64_t cpu_work_ns = period / 8;
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame.frame_id, resumed, 0);
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame.frame_id,
+		                resumed + blocked + cpu_work_ns, blocked);
+		auto next = predict(resumed + blocked + cpu_work_ns);
+		return next.desired_present_time_ns - next.wake_up_time_ns;
+	};
+	auto busy_lead = lead_after_acquiring(0);
+	CHECK(busy_lead > cold);
+	CHECK(lead_after_acquiring(period) == busy_lead);
+	CHECK(lead_after_acquiring(2 * period) == busy_lead);
 	u_pc_destroy(&upc);
 }
