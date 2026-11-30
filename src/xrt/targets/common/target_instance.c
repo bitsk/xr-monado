@@ -25,6 +25,7 @@
 #include "main/comp_main_interface.h"
 #endif
 
+#include "xrt/xrt_config_drivers.h"
 #include "target_instance_parts.h"
 
 #include <assert.h>
@@ -175,7 +176,11 @@ xrt_instance_create(struct xrt_instance_info *ii, struct xrt_instance **out_xins
 
 	XRT_TRACE_MARKER();
 
+#ifdef XRT_BUILD_DRIVER_A081
+	int ret = xrt_prober_create_with_lists(&xp, &target_native_lists);
+#else
 	int ret = xrt_prober_create_with_lists(&xp, &target_lists);
+#endif
 	if (ret < 0) {
 		return XRT_ERROR_PROBER_CREATION_FAILED;
 	}

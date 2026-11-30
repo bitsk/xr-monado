@@ -25,6 +25,9 @@ set(tests
     tests_a081_prediction
     tests_vec3_angle
 	)
+if(XRT_BUILD_DRIVER_A081)
+	list(APPEND tests tests_qiyu_controllers)
+endif()
 if(XRT_HAVE_D3D11)
 	list(APPEND tests tests_aux_d3d_d3d11 tests_comp_client_d3d11)
 endif()
@@ -58,6 +61,11 @@ foreach(testname ${tests})
 endforeach()
 
 # For tests that require more than just aux_util, link those other libs down here.
+
+if(XRT_BUILD_DRIVER_A081)
+	target_include_directories(tests_qiyu_controllers PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/common)
+	target_link_libraries(tests_qiyu_controllers PRIVATE aux_math)
+endif()
 
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)

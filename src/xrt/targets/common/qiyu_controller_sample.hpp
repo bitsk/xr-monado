@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: BSL-1.0
+#pragma once
+#include <xr/controller/a081_controller_pose_wire.h>
+#include <cmath>
+#include "math/m_api.h"
+
+namespace qiyu {
+struct Sample {
+    a081_controller_pose_packet packet{};
+    uint64_t received_ns = 0;
+    bool trackable = false;
+};
+struct Inputs {
+    uint32_t valid_fields;
+    bool face0_click, face0_touch, face1_click, face1_touch, system_click, joystick_click, joystick_touch;
+    float joystick_x, joystick_y, trigger_value;
+    bool trigger_touch;
+    float grip_value;
+    bool grip_touch;
+};
+// Vendor bits in a081_controller_pose_packet.controls, from right-hand
+// presses; face0 is A/X, face1 B/Y. Full travel is index 9, middle 10.
+static constexpr uint32_t button_face0 = 0x10, button_face1 = 0x20, button_system = 0x40, button_joystick = 0x80;
+static constexpr uint32_t touch_joystick = 1, touch_trigger = 2, touch_face1 = 4, touch_face0 = 8;
+static constexpr float trigger_full = 9, grip_full = 10;
+
+inline bool accept(Sample (&samples)[2], uint64_t &session, const a081_controller_pose_packet &p, uint64_t now)
+{
+    if (p.magic != A081_CONTROLLER_POSE_MAGIC || p.version != A081_CONTROLLER_POSE_VERSION ||
+        p.bytes != sizeof(p) || p.hand > 1 || !p.session_id || !p.sequence ||
+        (p.flags & ~A081_CONTROLLER_POSE_KNOWN_FLAGS) ||
+        (p.controls & 0xe0f0000fu) || (p.joystick & 0xffff0000u) ||
+        p.coordinate_profile > A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW ||
+        !p.send_monotonic_ns || p.send_monotonic_ns > now ||
+        now - p.send_monotonic_ns >= A081_CONTROLLER_POSE_MAX_AGE_NS || !std::isfinite(p.confidence)) return false;
+    for (float v : p.position) if (!std::isfinite(v)) return false;
+    for (float v : p.orientation_xyzw) if (!std::isfinite(v)) return false;
+    if ((p.flags & A081_CONTROLLER_CLOCK_VALID) && (!p.sample_monotonic_ns ||
+        p.sample_monotonic_ns > p.send_monotonic_ns)) return false;
+    Sample &s = samples[p.hand];
+    if ((session && session != p.session_id) || p.sequence <= s.packet.sequence ||
+        ((p.flags & A081_CONTROLLER_CLOCK_VALID) && (s.packet.flags & A081_CONTROLLER_CLOCK_VALID) &&
+         p.sample_monotonic_ns < s.packet.sample_monotonic_ns)) return false;
+    session = p.session_id;
+    float norm_squared = 0;
+    for (float value : p.orientation_xyzw) norm_squared += value * value;
+    s.trackable = (p.flags & A081_CONTROLLER_POSE_REQUIRED_FLAGS) == A081_CONTROLLER_POSE_REQUIRED_FLAGS &&
+                  p.coordinate_profile == A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW && p.confidence >= .1f &&
+                  std::fabs(norm_squared - 1.f) < .01f;
+    s.packet = p;
+    s.received_ns = now;
+    return true;
+}
+
+inline Inputs inputs(const Sample &sample, uint64_t now)
+{
+    Inputs v{};
+    const auto &p = sample.packet;
+    if (!sample.received_ns || now < sample.received_ns ||
+        now - sample.received_ns >= A081_CONTROLLER_POSE_MAX_AGE_NS || !(p.flags & A081_CONTROLLER_CONTROLS_VALID))
+        return v;
+    const uint32_t mask = A081_CONTROLLER_CONTROLS_MASK(p.controls);
+    v.valid_fields = mask;
+    if ((mask & A081_CONTROLLER_CONTROLS_MODE1) == A081_CONTROLLER_CONTROLS_MODE1) {
+        const uint32_t buttons = A081_CONTROLLER_CONTROLS_BUTTONS(p.controls);
+        const uint32_t touch = A081_CONTROLLER_CONTROLS_TOUCH(p.controls);
+        v.face0_click = buttons & button_face0;
+        v.face1_click = buttons & button_face1;
+        v.joystick_click = buttons & button_joystick;
+        v.system_click = buttons & button_system;
+        v.face0_touch = v.face0_click || (touch & touch_face0);
+        v.face1_touch = v.face1_click || (touch & touch_face1);
+        v.joystick_touch = v.joystick_click || (touch & touch_joystick);
+        v.trigger_value = std::fmin(1.f, A081_CONTROLLER_CONTROLS_INDEX(p.controls) / trigger_full);
+        v.trigger_touch = v.trigger_value > 0 || (touch & touch_trigger);
+        v.grip_value = std::fmin(1.f, A081_CONTROLLER_CONTROLS_MIDDLE(p.controls) / grip_full);
+        v.grip_touch = v.grip_value > 0;
+    }
+    if (mask & A081_CONTROLLER_CONTROLS_JOYSTICK) {
+        const auto axis = [](uint32_t raw) {
+            const float value = int8_t(uint8_t(raw)) / 127.f;
+            return std::fabs(value) < .04f ? 0.f : std::fmax(-1.f, std::fmin(1.f, value));
+        };
+        v.joystick_x = axis(p.joystick >> 8);
+        v.joystick_y = axis(p.joystick);
+        v.joystick_touch = v.joystick_touch || v.joystick_x != 0 || v.joystick_y != 0;
+    }
+    return v;
+}
+
+inline bool tracked_pose(const Sample &sample, uint64_t now)
+{
+    return sample.trackable && now >= sample.packet.sample_monotonic_ns &&
+           now - sample.packet.sample_monotonic_ns < A081_CONTROLLER_POSE_MAX_AGE_NS;
+}
+
+inline xrt_pose anchored_pose(const a081_controller_pose_packet &p, const xrt_pose &anchor)
+{
+    xrt_pose body = {{p.orientation_xyzw[0], p.orientation_xyzw[1], p.orientation_xyzw[2], p.orientation_xyzw[3]},
+                     {p.position[0], p.position[1], p.position[2]}};
+    // Match the accepted OpenVR device frame. SDK forward +Z becomes controller forward -Z.
+    const xrt_quat forward = {0, 1, 0, 0};
+    xrt_quat orientation;
+    math_quat_rotate(&body.orientation, &forward, &orientation);
+    body.orientation = orientation;
+    xrt_pose out;
+    math_pose_transform(&body, &anchor, &out);
+    return out;
+}
+} // namespace qiyu
