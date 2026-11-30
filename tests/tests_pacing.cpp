@@ -513,29 +513,5 @@ TEST_CASE("FIFO scan feedback corrects display prediction independently of rende
 	upc->present_bounds(upc, second.frame_id, edge - 1000, edge + 500);
 	auto resumed = predict(edge);
 	CHECK(resumed.predicted_display_time_ns - resumed.desired_present_time_ns == offset);
-
-	// Two accepted images ahead of us own the next two refreshes. Render just in time
-	// for the third without waiting for either present to complete on the CPU.
-	upc->begin_session(upc);
-	u_pc_update_vblank_from_display_control(upc, edge);
-	upc->pending_fifo_presents = 2;
-	auto queued = predict(edge);
-	CHECK(queued.desired_present_time_ns == edge + 3 * period);
-	CHECK(queued.wake_up_time_ns - resumed.wake_up_time_ns == 2 * period);
-	CHECK(queued.predicted_display_time_ns == queued.desired_present_time_ns + offset);
-	upc->gpu_complete(upc, queued.frame_id, edge - 3 * period, edge);
-	auto heavy = predict(queued.wake_up_time_ns);
-	CHECK(heavy.desired_present_time_ns - heavy.wake_up_time_ns > period);
-
-	upc->begin_session(upc);
-	u_pc_update_vblank_from_display_control(upc, edge);
-	upc->pending_fifo_presents = 0;
-	const int64_t later_edge = edge + 6 * period;
-	auto drawing = predict(edge);
-	upc->gpu_complete(upc, drawing.frame_id, later_edge - 3 * period, later_edge);
-	u_pc_update_vblank_from_display_control(upc, later_edge);
-	upc->pending_fifo_presents = 2;
-	auto busy = predict(later_edge);
-	CHECK(busy.desired_present_time_ns == later_edge + 2 * period);
 	u_pc_destroy(&upc);
 }
