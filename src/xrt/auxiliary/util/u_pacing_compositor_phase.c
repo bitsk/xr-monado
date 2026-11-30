@@ -329,7 +329,15 @@ pc_predict(struct u_pacing_compositor *upc,
 	int64_t phase = ft->last_present_time_ns;
 	int64_t steps = MAX(INT64_C(0), (earliest - phase + period - 1) / period);
 	int64_t desired_present_time_ns = phase + steps * period;
-	int64_t predicted_display_time_ns = calc_display_time(ft, desired_present_time_ns + ft->fifo_delay_ns);
+	int64_t estimated_scan_ns = desired_present_time_ns + ft->fifo_delay_ns;
+	// With enough measured GPU and CPU headroom for one refresh, latch as late as
+	// the FIFO permits. Each older pending present must consume its own scan edge.
+	// Under a longer workload keep GPU submissions pipelined.
+	if (ft->last_vblank_ns && upc->pending_fifo_presents && lead < period) {
+		int64_t fifo_scan_ns = ft->last_vblank_ns + ((int64_t)upc->pending_fifo_presents + 1) * period;
+		desired_present_time_ns = MAX(desired_present_time_ns, fifo_scan_ns);
+	}
+	int64_t predicted_display_time_ns = calc_display_time(ft, MAX(estimated_scan_ns, desired_present_time_ns));
 
 	int64_t wake_up_time_ns = desired_present_time_ns - lead;
 	int64_t present_slop_ns = U_TIME_HALF_MS_IN_NS;

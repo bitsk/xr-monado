@@ -66,6 +66,9 @@ enum u_timing_point
  */
 struct u_pacing_compositor
 {
+	//! Direct FIFO presents still pending in WSI at prediction, polled by the owning target.
+	uint32_t pending_fifo_presents;
+
 	/*!
 	 * Predict the next frame.
 	 *

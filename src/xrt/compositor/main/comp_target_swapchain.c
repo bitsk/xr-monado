@@ -967,6 +967,16 @@ comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
 	int64_t min_display_period_ns = 0;
 	int64_t now_ns = os_monotonic_get_ns();
 
+#ifdef VK_KHR_present_wait
+	if (uses_fifo_phase_feedback(cts)) {
+		uint32_t pending = 0;
+		for (uint32_t i = 0; i < ct->image_count; ++i) {
+			pending += ct->images[i].observed_present_id != 0;
+		}
+		cts->upc->pending_fifo_presents = pending;
+	}
+#endif
+
 	u_pc_predict(cts->upc,                     //
 	             now_ns,                       //
 	             &frame_id,                    //
@@ -978,6 +988,10 @@ comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
 	             &min_display_period_ns);      //
 
 	cts->current_frame_id = frame_id;
+	if (debug_get_bool_option_a081_frame_timing() && cts->vblank.thread_running) {
+		fprintf(stderr, "COMP_FIFO_PREDICT id=%" PRId64 " pending=%u now_ns=%" PRId64 "\n",
+		        frame_id, cts->upc->pending_fifo_presents, now_ns);
+	}
 
 	*out_frame_id = frame_id;
 	*out_wake_up_time_ns = wake_up_time_ns;
