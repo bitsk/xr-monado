@@ -163,6 +163,9 @@ struct u_pacing_compositor
 	                 int64_t gpu_end_ns,
 	                 int64_t when_ns);
 
+	//! Begin a new active display sequence after the native compositor was stopped.
+	void (*begin_session)(struct u_pacing_compositor *upc);
+
 	//! Optional submit-to-completion feedback on the ordered fence worker, in host monotonic time.
 	void (*gpu_complete)(struct u_pacing_compositor *upc, int64_t frame_id, int64_t submit_ns, int64_t complete_ns);
 

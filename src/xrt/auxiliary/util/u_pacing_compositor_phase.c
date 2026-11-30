@@ -9,6 +9,7 @@
 
 #include "math/m_api.h"
 #include "os/os_time.h"
+#include "os/os_threading.h"
 
 #include "util/u_var.h"
 #include "util/u_time.h"
@@ -111,7 +112,9 @@ struct phase_timing
 	 */
 	struct u_var_draggable_f32 present_to_display_offset_ms;
 
-	//! GPU fields have one writer (the ordered fence worker).
+	//! Session changes and fence completions serialize here. Prediction reads the budgets lock-free.
+	struct os_mutex completion_lock;
+	int64_t first_session_frame_id;
 	atomic_int_fast64_t gpu_budget_ns;
 	atomic_int_fast64_t completion_interval_ns;
 	int64_t last_completion_ns;
@@ -179,9 +182,28 @@ update_budget(int64_t previous, int64_t measured, int64_t period)
 }
 
 static void
+pc_begin_session(struct u_pacing_compositor *upc)
+{
+	struct phase_timing *ft = phase_timing(upc);
+	ft->last_target_ns = 0;
+	ft->cpu_budget_ns = 0;
+	os_mutex_lock(&ft->completion_lock);
+	ft->first_session_frame_id = ft->frame_id_generator + 1;
+	ft->last_completion_ns = 0;
+	atomic_store_explicit(&ft->gpu_budget_ns, ft->frame_period_ns / 2, memory_order_relaxed);
+	atomic_store_explicit(&ft->completion_interval_ns, ft->frame_period_ns, memory_order_relaxed);
+	os_mutex_unlock(&ft->completion_lock);
+}
+
+static void
 pc_gpu_complete(struct u_pacing_compositor *upc, int64_t frame_id, int64_t submit_ns, int64_t complete_ns)
 {
 	struct phase_timing *ft = phase_timing(upc);
+	os_mutex_lock(&ft->completion_lock);
+	if (frame_id < ft->first_session_frame_id) {
+		os_mutex_unlock(&ft->completion_lock);
+		return;
+	}
 	int64_t period = ft->frame_period_ns;
 	int64_t budget = atomic_load_explicit(&ft->gpu_budget_ns, memory_order_relaxed);
 	atomic_store_explicit(&ft->gpu_budget_ns, update_budget(budget, complete_ns - submit_ns, period),
@@ -193,6 +215,7 @@ pc_gpu_complete(struct u_pacing_compositor *upc, int64_t frame_id, int64_t submi
 		                      memory_order_relaxed);
 	}
 	ft->last_completion_ns = complete_ns;
+	os_mutex_unlock(&ft->completion_lock);
 }
 
 static int64_t
@@ -449,7 +472,7 @@ pc_destroy(struct u_pacing_compositor *upc)
 	struct phase_timing *ft = phase_timing(upc);
 
 	u_var_remove_root(ft);
-
+	os_mutex_destroy(&ft->completion_lock);
 	free(ft);
 }
 
@@ -467,6 +490,11 @@ u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pa
 	if (ft == NULL) {
 		return XRT_ERROR_ALLOCATION;
 	}
+	if (os_mutex_init(&ft->completion_lock) != 0) {
+		free(ft);
+		return XRT_ERROR_THREADING_INIT_FAILURE;
+	}
+	ft->base.begin_session = pc_begin_session;
 	ft->base.predict = pc_predict;
 	ft->base.gpu_complete = pc_gpu_complete;
 	ft->base.mark_point = pc_mark_point;

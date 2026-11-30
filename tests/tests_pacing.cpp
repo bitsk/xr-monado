@@ -440,5 +440,19 @@ TEST_CASE("Display phase pacer follows completed GPU work and reports missed ref
 	auto missed = predict(next.desired_present_time_ns + 2 * period);
 	CHECK(missed.predicted_display_period_ns == 3 * period);
 	CHECK(missed.wake_up_time_ns >= next.desired_present_time_ns + 2 * period);
+
+	// A warm-up session stopped. Its final GPU submission can complete after the next session begins.
+	int64_t resumed = missed.desired_present_time_ns + 403 * period;
+	upc->begin_session(upc);
+	upc->gpu_complete(upc, missed.frame_id, resumed - 5 * period, resumed);
+	auto first = predict(resumed);
+	CHECK(first.frame_id == missed.frame_id + 1);
+	CHECK(first.predicted_display_period_ns == period);
+	CHECK(first.desired_present_time_ns - first.wake_up_time_ns == cold);
+	upc->gpu_complete(upc, first.frame_id, first.desired_present_time_ns - period / 2,
+	                  first.desired_present_time_ns);
+	auto second = predict(first.wake_up_time_ns + period);
+	CHECK(second.predicted_display_period_ns == period);
+	CHECK(second.desired_present_time_ns - first.desired_present_time_ns == period);
 	u_pc_destroy(&upc);
 }

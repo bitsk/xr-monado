@@ -1065,6 +1065,16 @@ comp_target_swapchain_update_timings(struct comp_target *ct)
 }
 
 static void
+comp_target_swapchain_begin_session(struct comp_target *ct)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	// Deferred targets create their first pacer with their first swapchain.
+	if (cts->upc && cts->upc->begin_session) {
+		cts->upc->begin_session(cts->upc);
+	}
+}
+
+static void
 comp_target_swapchain_gpu_complete(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
@@ -1177,6 +1187,7 @@ comp_target_swapchain_init_and_set_fnptrs(struct comp_target_swapchain *cts,
 	cts->base.calc_frame_pacing = comp_target_swapchain_calc_frame_pacing;
 	cts->base.mark_timing_point = comp_target_swapchain_mark_timing_point;
 	cts->base.update_timings = comp_target_swapchain_update_timings;
+	cts->base.begin_session = comp_target_swapchain_begin_session;
 	cts->base.gpu_complete = comp_target_swapchain_gpu_complete;
 	cts->base.info_gpu = comp_target_swapchain_info_gpu;
 	cts->base.queue_supports_present = comp_target_swapchain_queue_supports_present;

@@ -291,6 +291,9 @@ struct comp_target
 	 */
 	VkResult (*update_timings)(struct comp_target *ct);
 
+	//! Notify a pacing target that its native session has started.
+	void (*begin_session)(struct comp_target *ct);
+
 	void (*gpu_complete)(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns);
 
 	/*!

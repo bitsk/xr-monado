@@ -156,6 +156,10 @@ compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_sessi
 	}
 	// clang-format on
 
+	if (c->target->begin_session) {
+		c->target->begin_session(c->target);
+	}
+
 	return XRT_SUCCESS;
 }
 
