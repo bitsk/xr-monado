@@ -424,13 +424,18 @@ multi_main_loop(struct multi_system_compositor *msc)
 		int64_t predicted_display_period_ns = 0;
 
 		// Get the information for the next frame.
-		xrt_comp_predict_frame(            //
+		ret = xrt_comp_predict_frame(      //
 		    xc,                            //
 		    &frame_id,                     //
 		    &wake_up_time_ns,              //
 		    &predicted_gpu_time_ns,        //
 		    &predicted_display_time_ns,    //
 		    &predicted_display_period_ns); //
+		if (ret != XRT_SUCCESS) {
+			U_LOG_E("Failed to predict the next compositor frame: %d", ret);
+			os_thread_helper_lock(&msc->oth);
+			break;
+		}
 
 		// Do this as soon as we have the new display time.
 		broadcast_timings_to_clients(msc, predicted_display_time_ns);
