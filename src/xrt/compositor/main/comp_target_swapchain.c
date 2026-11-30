@@ -46,7 +46,7 @@
  * to 3 anyways so we get what we want.
  */
 DEBUG_GET_ONCE_NUM_OPTION(preferred_at_least_image_count, "XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT", 2)
-DEBUG_GET_ONCE_BOOL_OPTION(use_present_wait, "XRT_COMPOSITOR_USE_PRESENT_WAIT", false)
+DEBUG_GET_ONCE_BOOL_OPTION(a081_frame_timing, "XRT_A081_COMPOSITOR_TIMING", false)
 
 static inline struct vk_bundle *
 get_vk(struct comp_target_swapchain *cts)
@@ -375,79 +375,32 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 	free(timings);
 }
 
-static void
+static VkResult
 do_update_timings_vblank_thread(struct comp_target_swapchain *cts)
 {
 	if (!cts->vblank.thread_running) {
-		return;
+		return VK_SUCCESS;
 	}
 
 	int64_t last_vblank_ns;
 
 	os_thread_helper_lock(&cts->vblank.event_thread);
+	VkResult result = cts->vblank.result;
 	last_vblank_ns = cts->vblank.last_vblank_ns;
 	cts->vblank.last_vblank_ns = 0;
 	os_thread_helper_unlock(&cts->vblank.event_thread);
 
 	if (last_vblank_ns) {
 		u_pc_update_vblank_from_display_control(cts->upc, last_vblank_ns);
+		if (debug_get_bool_option_a081_frame_timing()) {
+			fprintf(stderr, "COMP_VBLANK_EVENT host_observed_ns=%" PRId64 "\n", last_vblank_ns);
+		}
 	}
+	return result;
 }
 
 #if defined(VK_EXT_display_surface_counter) && defined(VK_EXT_display_control)
-static bool
-check_surface_counter_caps(struct comp_target *ct, struct vk_bundle *vk, struct comp_target_swapchain *cts)
-{
-	if (!vk->has_EXT_display_surface_counter) {
-		return true;
-	}
-
-	VkSurfaceCapabilities2EXT caps = {
-	    .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES2_EXT,
-	};
-
-	VkResult ret = vk->vkGetPhysicalDeviceSurfaceCapabilities2EXT(vk->physical_device, cts->surface.handle, &caps);
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "vkGetPhysicalDeviceSurfaceCapabilities2EXT: %s", vk_result_string(ret));
-		return false;
-	}
-
-	cts->surface.surface_counter_flags = caps.supportedSurfaceCounters;
-	COMP_DEBUG(ct->c, "Supported surface counter flags: %d", caps.supportedSurfaceCounters);
-
-	return true;
-}
-
-static uint64_t
-get_surface_counter_val(struct comp_target *ct)
-{
-	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
-	struct vk_bundle *vk = get_vk(cts);
-	VkResult ret;
-
-	if ((cts->surface.surface_counter_flags & VK_SURFACE_COUNTER_VBLANK_EXT) == 0) {
-		return 0;
-	}
-
-	uint64_t counter_val = 0;
-	ret = vk->vkGetSwapchainCounterEXT( //
-	    vk->device,                     // device
-	    cts->swapchain.handle,          // swapchain
-	    VK_SURFACE_COUNTER_VBLANK_EXT,  // counter
-	    &counter_val);                  // pCounterValue
-
-	if (ret == VK_SUCCESS) {
-		COMP_SPEW(cts->base.c, "vkGetSwapchainCounterEXT: %" PRIu64, counter_val);
-	} else if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
-		COMP_ERROR(cts->base.c, "vkGetSwapchainCounterEXT: Swapchain out of date!");
-	} else {
-		COMP_ERROR(cts->base.c, "vkGetSwapchainCounterEXT: %s", vk_result_string(ret));
-	}
-
-	return counter_val;
-}
-
-static bool
+static VkResult
 vblank_event_func(struct comp_target *ct, int64_t *out_timestamp_ns)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
@@ -465,7 +418,7 @@ vblank_event_func(struct comp_target *ct, int64_t *out_timestamp_ns)
 	ret = vk->vkRegisterDisplayEventEXT(vk->device, cts->display, &event_info, NULL, &vblank_event_fence);
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(ct->c, "vkRegisterDisplayEventEXT: %s", vk_result_string(ret));
-		return false;
+		return ret;
 	}
 
 	// Name for debugging.
@@ -480,40 +433,13 @@ vblank_event_func(struct comp_target *ct, int64_t *out_timestamp_ns)
 	// As quickly as possible after the fence has fired.
 	int64_t now_ns = os_monotonic_get_ns();
 
-	bool valid = false;
 	if (ret == VK_SUCCESS) {
-		/*
-		 * Causes a lot of multiple thread access validation warnings
-		 * and is currently not used by the code so skip for now.
-		 */
-#if 0
-		uint64_t counter_val = get_surface_counter_val(ct);
-
-		static uint64_t last_ns = 0;
-		uint64_t diff_ns = now_ns - last_ns;
-		last_ns = now_ns;
-
-		double now_ms_f = time_ns_to_ms_f(now_ns);
-		double diff_ms_f = time_ns_to_ms_f(diff_ns);
-
-		COMP_DEBUG(ct->c, "vblank event at os time %fms, diff: %fms, vblank: #%lu", now_ms_f, diff_ms_f,
-		           counter_val);
-#else
-		(void)&get_surface_counter_val;
-#endif
-
 		*out_timestamp_ns = now_ns;
-		valid = true;
-
-	} else if (ret == VK_TIMEOUT) {
-		COMP_WARN(ct->c, "vkWaitForFences: VK_TIMEOUT");
 	} else {
-		COMP_ERROR(ct->c, "vkWaitForFences: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "First-pixel-out fence: %s", vk_result_string(ret));
 	}
-
 	vk->vkDestroyFence(vk->device, vblank_event_fence, NULL);
-
-	return valid;
+	return ret;
 }
 
 static void *
@@ -555,14 +481,16 @@ run_vblank_event_thread(void *ptr)
 		os_thread_helper_unlock(&cts->vblank.event_thread);
 
 		int64_t when_ns = 0;
-		bool valid = vblank_event_func(ct, &when_ns);
+		VkResult result = vblank_event_func(ct, &when_ns);
 
 		// Just keep swimming.
 		os_thread_helper_lock(&cts->vblank.event_thread);
 
-		if (valid) {
-			cts->vblank.last_vblank_ns = when_ns;
+		cts->vblank.result = result;
+		if (result != VK_SUCCESS) {
+			break;
 		}
+		cts->vblank.last_vblank_ns = when_ns;
 	}
 
 	os_thread_helper_unlock(&cts->vblank.event_thread);
@@ -608,14 +536,22 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	int64_t now_ns = os_monotonic_get_ns();
 	// Some platforms really don't like the pacing_compositor code.
 	bool use_display_timing_if_available = cts->timing_usage == COMP_TARGET_USE_DISPLAY_IF_AVAILABLE;
-	if (cts->upc == NULL && use_display_timing_if_available && vk->has_GOOGLE_display_timing) {
-		u_pc_display_timing_create(ct->c->frame_interval_ns, &U_PC_DISPLAY_TIMING_CONFIG_DEFAULT, &cts->upc);
-	} else if (cts->upc == NULL) {
-		u_pc_fake_create(ct->c->frame_interval_ns, now_ns, &cts->upc);
+	if (cts->upc == NULL) {
+		xrt_result_t result;
+		if (use_display_timing_if_available && vk->has_GOOGLE_display_timing) {
+			result = u_pc_display_timing_create(ct->c->frame_interval_ns, &U_PC_DISPLAY_TIMING_CONFIG_DEFAULT,
+			                                    &cts->upc);
+		} else {
+			result = u_pc_phase_create(ct->c->frame_interval_ns, now_ns, &cts->upc);
+		}
+		if (result != XRT_SUCCESS) {
+			COMP_ERROR(ct->c, "Creating compositor pacer failed: %d", result);
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
 	}
 
 	// if we have the present wait extension, mark it as supported now
-	ct->wait_for_present_supported = vk->has_KHR_present_wait && debug_get_bool_option_use_present_wait();
+	ct->wait_for_present_supported = vk->features.present_wait;
 
 	if (!vk->features.swapchain_maintenance1) {
 		COMP_ERROR(ct->c, "Presentation fences require VK_EXT_swapchain_maintenance1 and swapchainMaintenance1");
@@ -742,6 +678,22 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	    .oldSwapchain = old_swapchain_handle,
 	};
 
+#if defined(VK_EXT_display_control) && defined(VK_EXT_display_surface_counter)
+	VkSwapchainCounterCreateInfoEXT counters = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_COUNTER_CREATE_INFO_EXT};
+	if (vk->has_EXT_display_control && vk->has_EXT_display_surface_counter && cts->display != VK_NULL_HANDLE) {
+		VkSurfaceCapabilities2EXT caps = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_EXT};
+		ret = vk->vkGetPhysicalDeviceSurfaceCapabilities2EXT(vk->physical_device, cts->surface.handle, &caps);
+		VK_CHK_AND_RET(ret, "vkGetPhysicalDeviceSurfaceCapabilities2EXT");
+		counters.surfaceCounters = caps.supportedSurfaceCounters & VK_SURFACE_COUNTER_VBLANK_BIT_EXT;
+		cts->surface.surface_counter_flags = counters.surfaceCounters;
+		if (counters.surfaceCounters) {
+			vk_append_to_pnext_chain((VkBaseInStructure *)&swapchain_info, (VkBaseInStructure *)&counters);
+		}
+		COMP_INFO(ct->c, "Display feedback: vblank_counter=%u present_wait=%u mode=%d",
+		          counters.surfaceCounters, vk->features.present_wait, cts->present_mode);
+	}
+#endif
+
 	// Print what we are creating.
 	vk_print_swapchain_create_info(vk, &swapchain_info, print_log_level);
 
@@ -774,10 +726,6 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	VK_CHK_AND_RET(ret, "create_image_views");
 
 #ifdef VK_EXT_display_control
-	if (!check_surface_counter_caps(ct, vk, cts)) {
-		COMP_ERROR(ct->c, "Failed to query surface counter capabilities");
-	}
-
 	if (vk->has_EXT_display_control && cts->display != VK_NULL_HANDLE) {
 		if (cts->vblank.thread_running) {
 			// Already running.
@@ -785,6 +733,7 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 			COMP_INFO(ct->c, "Started vblank event thread!");
 		} else {
 			COMP_ERROR(ct->c, "Failed to start vblank event thread!");
+			return VK_ERROR_INITIALIZATION_FAILED;
 		}
 	} else {
 		COMP_INFO(ct->c, "Not using vblank event thread!");
@@ -934,7 +883,20 @@ comp_target_swapchain_present(struct comp_target *ct,
 #endif
 
 
+	int64_t before_present_ns = os_monotonic_get_ns();
 	VkResult ret = comp_target_swapchain_queue_present(cts, present_queue, index, &present_info);
+#ifdef VK_KHR_present_wait
+	if ((ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) && vk->features.present_wait &&
+	    debug_get_bool_option_a081_frame_timing()) {
+		struct comp_target_image *image = &ct->images[index];
+		if (image->observed_present_id) {
+			fprintf(stderr, "COMP_PRESENT_UNOBSERVED id=%" PRIu64 " reason=image_reused\n",
+			        image->observed_present_id);
+		}
+		image->observed_present_id = (uint64_t)cts->current_frame_id;
+		image->present_lower_bound_ns = before_present_ns;
+	}
+#endif
 
 
 #ifdef VK_EXT_display_control
@@ -989,7 +951,8 @@ comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
                                         int64_t *out_wake_up_time_ns,
                                         int64_t *out_desired_present_time_ns,
                                         int64_t *out_present_slop_ns,
-                                        int64_t *out_predicted_display_time_ns)
+                                        int64_t *out_predicted_display_time_ns,
+                                        int64_t *out_predicted_display_period_ns)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 
@@ -998,7 +961,6 @@ comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
 	int64_t desired_present_time_ns = 0;
 	int64_t present_slop_ns = 0;
 	int64_t predicted_display_time_ns = 0;
-	int64_t predicted_display_period_ns = 0;
 	int64_t min_display_period_ns = 0;
 	int64_t now_ns = os_monotonic_get_ns();
 
@@ -1009,7 +971,7 @@ comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
 	             &desired_present_time_ns,     //
 	             &present_slop_ns,             //
 	             &predicted_display_time_ns,   //
-	             &predicted_display_period_ns, //
+	             out_predicted_display_period_ns, //
 	             &min_display_period_ns);      //
 
 	cts->current_frame_id = frame_id;
@@ -1055,9 +1017,53 @@ comp_target_swapchain_update_timings(struct comp_target *ct)
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 
 	do_update_timings_google_display_timing(cts);
-	do_update_timings_vblank_thread(cts);
+	if (debug_get_bool_option_a081_frame_timing() && cts->swapchain.handle != VK_NULL_HANDLE) {
+#if defined(VK_EXT_display_control) && defined(VK_EXT_display_surface_counter)
+		if (cts->surface.surface_counter_flags & VK_SURFACE_COUNTER_VBLANK_BIT_EXT) {
+			uint64_t counter;
+			struct vk_bundle *vk = get_vk(cts);
+			VkResult result = vk->vkGetSwapchainCounterEXT(vk->device, cts->swapchain.handle,
+			                                               VK_SURFACE_COUNTER_VBLANK_BIT_EXT, &counter);
+			VK_CHK_AND_RET(result, "vkGetSwapchainCounterEXT");
+			fprintf(stderr, "COMP_DISPLAY_COUNTER count=%" PRIu64 " observed_ns=%" PRIu64 "\n",
+			        counter, (uint64_t)os_monotonic_get_ns());
+		}
+#endif
+#ifdef VK_KHR_present_wait
+		for (uint32_t i = 0; i < ct->image_count; ++i) {
+			struct comp_target_image *image = &ct->images[i];
+			if (!image->observed_present_id) {
+				continue;
+			}
+			struct vk_bundle *vk = get_vk(cts);
+			int64_t before = os_monotonic_get_ns();
+			VkResult result = vk->vkWaitForPresentKHR(vk->device, cts->swapchain.handle,
+			                                         image->observed_present_id, 0);
+			if (result == VK_TIMEOUT) {
+				image->present_lower_bound_ns = before;
+				continue;
+			}
+			if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+				COMP_ERROR(ct->c, "Polling present ID %" PRIu64 ": %s", image->observed_present_id,
+				           vk_result_string(result));
+				return result;
+			}
+			fprintf(stderr, "COMP_PRESENT_OBSERVED id=%" PRIu64 " lower_ns=%" PRId64 " upper_ns=%" PRIu64 "\n",
+			        image->observed_present_id, image->present_lower_bound_ns, (uint64_t)os_monotonic_get_ns());
+			image->observed_present_id = 0;
+		}
+#endif
+	}
+	return do_update_timings_vblank_thread(cts);
+}
 
-	return VK_SUCCESS;
+static void
+comp_target_swapchain_gpu_complete(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	if (cts->upc->gpu_complete) {
+		cts->upc->gpu_complete(cts->upc, frame_id, submit_ns, complete_ns);
+	}
 }
 
 static void
@@ -1164,6 +1170,7 @@ comp_target_swapchain_init_and_set_fnptrs(struct comp_target_swapchain *cts,
 	cts->base.calc_frame_pacing = comp_target_swapchain_calc_frame_pacing;
 	cts->base.mark_timing_point = comp_target_swapchain_mark_timing_point;
 	cts->base.update_timings = comp_target_swapchain_update_timings;
+	cts->base.gpu_complete = comp_target_swapchain_gpu_complete;
 	cts->base.info_gpu = comp_target_swapchain_info_gpu;
 	cts->base.queue_supports_present = comp_target_swapchain_queue_supports_present;
 

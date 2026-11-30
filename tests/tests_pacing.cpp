@@ -345,7 +345,7 @@ TEST_CASE("u_pacing_compositor_fake")
 {
 	MockClock clock;
 	u_pacing_compositor *upc = nullptr;
-	REQUIRE(XRT_SUCCESS == u_pc_fake_create(frame_interval_ns.count(), clock.now(), &upc));
+	REQUIRE(XRT_SUCCESS == u_pc_phase_create(frame_interval_ns.count(), clock.now(), &upc));
 	REQUIRE(upc != nullptr);
 
 	clock.advance(1ms);
@@ -400,5 +400,45 @@ TEST_CASE("u_pacing_compositor_fake")
 			drainDisplayTimingQueue(queue, clock.now(), upc);
 		}
 	}
+	u_pc_destroy(&upc);
+}
+
+TEST_CASE("Display phase pacer follows completed GPU work and reports missed refreshes")
+{
+	const int64_t period = 11112963;
+	const int64_t start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto p = predict(start);
+	int64_t cold = p.desired_present_time_ns - p.wake_up_time_ns;
+	int64_t completed = start;
+	for (int i = 0; i < 20; ++i) {
+		completed += 2 * period;
+		upc->gpu_complete(upc, p.frame_id, completed - 8 * period, completed);
+		p = predict(completed);
+	}
+	CHECK(p.predicted_display_period_ns == 2 * period);
+	CHECK(p.desired_present_time_ns - p.wake_up_time_ns > cold);
+	CHECK(p.desired_present_time_ns - p.wake_up_time_ns <= 2 * period);
+	for (int i = 0; i < 80; ++i) {
+		completed += period;
+		upc->gpu_complete(upc, p.frame_id, completed - period / 3 + (i % 2 ? 100000 : -100000), completed);
+		p = predict(completed);
+	}
+	CHECK(p.predicted_display_period_ns == period);
+	CHECK(p.desired_present_time_ns - p.wake_up_time_ns < cold);
+	auto next = predict(completed);
+	CHECK(next.desired_present_time_ns == p.desired_present_time_ns + period);
+	u_pc_update_vblank_from_display_control(upc, next.desired_present_time_ns + period / 32);
+	auto missed = predict(next.desired_present_time_ns + 2 * period);
+	CHECK(missed.predicted_display_period_ns == 3 * period);
+	CHECK(missed.wake_up_time_ns >= next.desired_present_time_ns + 2 * period);
 	u_pc_destroy(&upc);
 }

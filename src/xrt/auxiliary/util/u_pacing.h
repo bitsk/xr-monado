@@ -163,6 +163,9 @@ struct u_pacing_compositor
 	                 int64_t gpu_end_ns,
 	                 int64_t when_ns);
 
+	//! Optional submit-to-completion feedback on the ordered fence worker, in host monotonic time.
+	void (*gpu_complete)(struct u_pacing_compositor *upc, int64_t frame_id, int64_t submit_ns, int64_t complete_ns);
+
 	/*!
 	 * Provide a vblank timing information, derived from the
 	 * VK_EXT_display_control extension. Since the extension only says when
@@ -742,7 +745,7 @@ u_pc_display_timing_create(int64_t estimated_frame_period_ns,
  * @see u_pacing_compositor
  */
 xrt_result_t
-u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc);
+u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc);
 
 /*!
  * Creates a new application pacing factory helper.

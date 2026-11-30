@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
- * @brief  For generating a fake timing.
+ * @brief  Display-phase and GPU-completion pacing.
  * @author Jakob Bornecrantz <jakob@collabora.com>
  * @ingroup aux_util
  */
 
+#include "math/m_api.h"
 #include "os/os_time.h"
 
 #include "util/u_var.h"
@@ -21,7 +22,7 @@
 
 #include <stdio.h>
 #include <assert.h>
-#include <math.h>
+#include <stdatomic.h>
 
 DEBUG_GET_ONCE_LOG_OPTION(log_level_fake, "U_PACING_COMPOSITOR_FAKE_LOG", U_LOGGING_INFO)
 
@@ -39,8 +40,6 @@ DEBUG_GET_ONCE_LOG_OPTION(log_level_fake, "U_PACING_COMPOSITOR_FAKE_LOG", U_LOGG
  */
 
 DEBUG_GET_ONCE_FLOAT_OPTION(present_to_display_offset_ms, "U_PACING_COMP_PRESENT_TO_DISPLAY_OFFSET_MS", 4.0f)
-DEBUG_GET_ONCE_FLOAT_OPTION(min_comp_time_ms, "U_PACING_COMP_MIN_TIME_MS", 3.0f)
-DEBUG_GET_ONCE_FLOAT_OPTION(comp_time_fraction_percent, "U_PACING_COMP_TIME_FRACTION_PERCENT", 20.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 
 // We keep track of this number of frames.
@@ -100,7 +99,7 @@ struct frame
  * compositor can't get any good or limited feedback from the presentation
  * engine about timing.
  */
-struct fake_timing
+struct phase_timing
 {
 	struct u_pacing_compositor base;
 
@@ -121,8 +120,12 @@ struct fake_timing
 	 */
 	struct u_var_draggable_f32 present_to_display_offset_ms;
 
-	//! The amount of time that the application needs to render frame.
-	int64_t comp_time_ns;
+	//! GPU fields have one writer (the ordered fence worker).
+	atomic_int_fast64_t gpu_budget_ns;
+	atomic_int_fast64_t completion_interval_ns;
+	int64_t last_completion_ns;
+	int64_t cpu_budget_ns;
+	int64_t last_target_ns;
 
 	//! This won't run out, trust me.
 	int64_t frame_id_generator;
@@ -141,14 +144,14 @@ struct fake_timing
  *
  */
 
-static inline struct fake_timing *
-fake_timing(struct u_pacing_compositor *upc)
+static inline struct phase_timing *
+phase_timing(struct u_pacing_compositor *upc)
 {
-	return (struct fake_timing *)upc;
+	return (struct phase_timing *)upc;
 }
 
 static struct frame *
-get_frame_or_null(struct fake_timing *ft, int64_t frame_id)
+get_frame_or_null(struct phase_timing *ft, int64_t frame_id)
 {
 	uint64_t index = (uint64_t)frame_id % FRAME_COUNT;
 	struct frame *f = &ft->frames[index];
@@ -161,7 +164,7 @@ get_frame_or_null(struct fake_timing *ft, int64_t frame_id)
 }
 
 static struct frame *
-get_new_frame(struct fake_timing *ft)
+get_new_frame(struct phase_timing *ft)
 {
 	int64_t frame_id = ++ft->frame_id_generator;
 
@@ -175,36 +178,42 @@ get_new_frame(struct fake_timing *ft)
 	return f;
 }
 
+// Limit one delayed observation to two periods. Attack faster than decay so
+// sustained changes move the wake time, while a single stall cannot wind it up.
 static int64_t
-predict_next_frame_present_time(struct fake_timing *ft, int64_t now_ns)
+update_budget(int64_t previous, int64_t measured, int64_t period)
 {
-	int64_t time_needed_ns = ft->comp_time_ns;
-	int64_t predicted_present_time_ns = ft->last_present_time_ns + ft->frame_period_ns;
+	int64_t sample = MIN(measured, 2 * period);
+	return previous + (sample - previous) / (sample > previous ? 2 : 8);
+}
 
-	while (now_ns + time_needed_ns > predicted_present_time_ns) {
-		predicted_present_time_ns += ft->frame_period_ns;
+static void
+pc_gpu_complete(struct u_pacing_compositor *upc, int64_t frame_id, int64_t submit_ns, int64_t complete_ns)
+{
+	struct phase_timing *ft = phase_timing(upc);
+	int64_t period = ft->frame_period_ns;
+	int64_t budget = atomic_load_explicit(&ft->gpu_budget_ns, memory_order_relaxed);
+	atomic_store_explicit(&ft->gpu_budget_ns, update_budget(budget, complete_ns - submit_ns, period),
+	                      memory_order_relaxed);
+	if (ft->last_completion_ns != 0) {
+		int64_t interval = MIN(complete_ns - ft->last_completion_ns, 4 * period);
+		int64_t average = atomic_load_explicit(&ft->completion_interval_ns, memory_order_relaxed);
+		atomic_store_explicit(&ft->completion_interval_ns, average + (interval - average) / 4,
+		                      memory_order_relaxed);
 	}
-
-	return predicted_present_time_ns;
+	ft->last_completion_ns = complete_ns;
 }
 
 static int64_t
-calc_display_time(struct fake_timing *ft, int64_t present_time_ns)
+calc_display_time(struct phase_timing *ft, int64_t present_time_ns)
 {
 	double offset_ms = ft->present_to_display_offset_ms.val;
 	int64_t offset_ns = time_ms_f_to_ns(offset_ms);
 	return present_time_ns + offset_ns;
 }
 
-static int64_t
-get_percent_of_time(int64_t time_ns, double fraction_percent)
-{
-	double fraction = fraction_percent / 100.0;
-	return time_s_to_ns(time_ns_to_s(time_ns) * fraction);
-}
-
 static void
-print_and_reset(struct fake_timing *ft)
+print_and_reset(struct phase_timing *ft)
 {
 	struct u_pp_sink_stack_only sink;
 	u_pp_delegate_t dg = u_pp_sink_stack_only_init(&sink);
@@ -228,7 +237,7 @@ print_and_reset(struct fake_timing *ft)
 }
 
 static void
-calc_frame_stats(struct fake_timing *ft, struct frame *f)
+calc_frame_stats(struct phase_timing *ft, struct frame *f)
 {
 	if (!debug_get_bool_option_live_stats()) {
 		return;
@@ -249,7 +258,7 @@ calc_frame_stats(struct fake_timing *ft, struct frame *f)
 }
 
 static void
-calc_gpu_stats(struct fake_timing *ft, struct frame *f, int64_t gpu_start_ns, int64_t gpu_end_ns)
+calc_gpu_stats(struct phase_timing *ft, struct frame *f, int64_t gpu_start_ns, int64_t gpu_end_ns)
 {
 	if (!debug_get_bool_option_live_stats()) {
 		return;
@@ -288,17 +297,26 @@ pc_predict(struct u_pacing_compositor *upc,
            int64_t *out_predicted_display_period_ns,
            int64_t *out_min_display_period_ns)
 {
-	struct fake_timing *ft = fake_timing(upc);
+	struct phase_timing *ft = phase_timing(upc);
 
 	struct frame *f = get_new_frame(ft);
 
 	int64_t frame_id = f->frame_id;
-	int64_t desired_present_time_ns = predict_next_frame_present_time(ft, now_ns);
+	int64_t period = ft->frame_period_ns;
+	int64_t gpu_budget = atomic_load_explicit(&ft->gpu_budget_ns, memory_order_relaxed);
+	int64_t lead = MIN(2 * period, gpu_budget + ft->cpu_budget_ns + U_TIME_HALF_MS_IN_NS);
+	int64_t earliest = MAX(now_ns + lead, ft->last_target_ns + period / 2);
+	int64_t phase = ft->last_present_time_ns;
+	int64_t steps = MAX(INT64_C(0), (earliest - phase + period - 1) / period);
+	int64_t desired_present_time_ns = phase + steps * period;
 	int64_t predicted_display_time_ns = calc_display_time(ft, desired_present_time_ns);
 
-	int64_t wake_up_time_ns = desired_present_time_ns - ft->comp_time_ns;
+	int64_t wake_up_time_ns = desired_present_time_ns - lead;
 	int64_t present_slop_ns = U_TIME_HALF_MS_IN_NS;
-	int64_t predicted_display_period_ns = ft->frame_period_ns;
+	int64_t observed = atomic_load_explicit(&ft->completion_interval_ns, memory_order_relaxed);
+	int64_t target_interval = ft->last_target_ns ? desired_present_time_ns - ft->last_target_ns : period;
+	int64_t predicted_display_period_ns = MAX(INT64_C(1), (MAX(observed, target_interval) + period / 2) / period) * period;
+	ft->last_target_ns = desired_present_time_ns;
 	int64_t min_display_period_ns = ft->frame_period_ns;
 
 	// Set the frame info.
@@ -334,7 +352,7 @@ pc_predict(struct u_pacing_compositor *upc,
 static void
 pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns)
 {
-	struct fake_timing *ft = fake_timing(upc);
+	struct phase_timing *ft = phase_timing(upc);
 	struct frame *f = get_frame_or_null(ft, frame_id);
 
 	// Just drop info if no frame found.
@@ -346,7 +364,10 @@ pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_
 	switch (point) {
 	case U_TIMING_POINT_WAKE_UP: f->when_woke_ns = when_ns; break;
 	case U_TIMING_POINT_BEGIN: f->when_began_ns = when_ns; break;
-	case U_TIMING_POINT_SUBMIT_BEGIN: f->when_submit_began_ns = when_ns; break;
+	case U_TIMING_POINT_SUBMIT_BEGIN:
+		f->when_submit_began_ns = when_ns;
+		ft->cpu_budget_ns = update_budget(ft->cpu_budget_ns, when_ns - f->when_woke_ns, ft->frame_period_ns);
+		break;
 	case U_TIMING_POINT_SUBMIT_END:
 		f->when_submit_end_ns = when_ns;
 		calc_frame_stats(ft, f);
@@ -374,7 +395,7 @@ static void
 pc_info_gpu(
     struct u_pacing_compositor *upc, int64_t frame_id, int64_t gpu_start_ns, int64_t gpu_end_ns, int64_t when_ns)
 {
-	struct fake_timing *ft = fake_timing(upc);
+	struct phase_timing *ft = phase_timing(upc);
 
 	struct frame *f = get_frame_or_null(ft, frame_id);
 	if (f != NULL) {
@@ -414,16 +435,16 @@ pc_info_gpu(
 static void
 pc_update_vblank_from_display_control(struct u_pacing_compositor *upc, int64_t last_vblank_ns)
 {
-	struct fake_timing *ft = fake_timing(upc);
+	struct phase_timing *ft = phase_timing(upc);
 
 	// Use the last vblank time to sync to the output.
-	ft->last_present_time_ns = last_vblank_ns;
+	ft->last_present_time_ns = MAX(ft->last_present_time_ns, last_vblank_ns);
 }
 
 static void
 pc_update_present_offset(struct u_pacing_compositor *upc, int64_t frame_id, int64_t present_to_display_offset_ns)
 {
-	struct fake_timing *ft = fake_timing(upc);
+	struct phase_timing *ft = phase_timing(upc);
 
 	// not associating with frame IDs right now.
 	(void)frame_id;
@@ -436,7 +457,7 @@ pc_update_present_offset(struct u_pacing_compositor *upc, int64_t frame_id, int6
 static void
 pc_destroy(struct u_pacing_compositor *upc)
 {
-	struct fake_timing *ft = fake_timing(upc);
+	struct phase_timing *ft = phase_timing(upc);
 
 	u_var_remove_root(ft);
 
@@ -451,10 +472,14 @@ pc_destroy(struct u_pacing_compositor *upc)
  */
 
 xrt_result_t
-u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc)
+u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc)
 {
-	struct fake_timing *ft = U_TYPED_CALLOC(struct fake_timing);
+	struct phase_timing *ft = U_TYPED_CALLOC(struct phase_timing);
+	if (ft == NULL) {
+		return XRT_ERROR_ALLOCATION;
+	}
 	ft->base.predict = pc_predict;
+	ft->base.gpu_complete = pc_gpu_complete;
 	ft->base.mark_point = pc_mark_point;
 	ft->base.info = pc_info;
 	ft->base.info_gpu = pc_info_gpu;
@@ -481,39 +506,20 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 	    .max = +40.0,
 	};
 
-	// Set comp_time_ms to a percentage of the frame time.
-	float comp_time_fraction_percent = fabsf(debug_get_float_option_comp_time_fraction_percent());
-	ft->comp_time_ns = get_percent_of_time(estimated_frame_period_ns, comp_time_fraction_percent);
-
-	// Or at least a certain amount of time.
-	double min_comp_time_ms_f = debug_get_float_option_min_comp_time_ms();
-	int64_t min_comp_time_ns = time_ms_f_to_ns(min_comp_time_ms_f);
-
-	if (ft->comp_time_ns < min_comp_time_ns) {
-		ft->comp_time_ns = min_comp_time_ns;
-	}
-
-	// Make the next present time be in the future.
-	ft->last_present_time_ns = now_ns + U_TIME_1MS_IN_NS * 50;
+	atomic_init(&ft->gpu_budget_ns, estimated_frame_period_ns / 2);
+	atomic_init(&ft->completion_interval_ns, estimated_frame_period_ns);
+	ft->last_present_time_ns = now_ns;
 
 	// U variable tracking.
 	u_var_add_root(ft, "Compositor timing info", true);
 	u_var_add_draggable_f32(ft, &ft->present_to_display_offset_ms, "Present to display offset(ms)");
 	u_var_add_ro_i64(ft, &ft->frame_period_ns, "Frame period(ns)");
-	u_var_add_i64(ft, &ft->comp_time_ns, "Compositor time(ns)");
 	u_var_add_ro_i64(ft, &ft->last_present_time_ns, "Last present time(ns)");
 
 	// Return value.
 	*out_upc = &ft->base;
 
-	UPC_LOG_I(
-	    "Created pacer (non-feedback version aka \"fake\")"
-	    "\n\testimated_frame_period: %fms"
-	    "\n\tpercentage: %f%%"
-	    "\n\tmin_comp_time: %fms"
-	    "\n\tcomp_time: %fms",
-	    time_ns_to_ms_f(estimated_frame_period_ns), comp_time_fraction_percent, min_comp_time_ms_f,
-	    time_ns_to_ms_f(ft->comp_time_ns));
+	UPC_LOG_I("Display phase pacer, scanout period %.4f ms", time_ns_to_ms_f(estimated_frame_period_ns));
 
 	return XRT_SUCCESS;
 }

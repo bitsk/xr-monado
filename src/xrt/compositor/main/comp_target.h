@@ -66,6 +66,9 @@ struct comp_target_image
 	VkSemaphore present_wait;
 	VkFence present_fence;
 	bool present_pending;
+	//! Outstanding diagnostic present-ID observation for this swapchain image.
+	uint64_t observed_present_id;
+	int64_t present_lower_bound_ns;
 };
 
 /*!
@@ -269,7 +272,8 @@ struct comp_target
 	                          int64_t *out_wake_up_time_ns,
 	                          int64_t *out_desired_present_time_ns,
 	                          int64_t *out_present_slop_ns,
-	                          int64_t *out_predicted_display_time_ns);
+	                          int64_t *out_predicted_display_time_ns,
+	                          int64_t *out_predicted_display_period_ns);
 
 	/*!
 	 * The compositor tells the target a timing information about a single
@@ -286,6 +290,8 @@ struct comp_target
 	 * that we get the timing data as soon as possible.
 	 */
 	VkResult (*update_timings)(struct comp_target *ct);
+
+	void (*gpu_complete)(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns);
 
 	/*!
 	 * Provide frame timing information about GPU start and stop time.
@@ -516,7 +522,8 @@ comp_target_calc_frame_pacing(struct comp_target *ct,
                               int64_t *out_wake_up_time_ns,
                               int64_t *out_desired_present_time_ns,
                               int64_t *out_present_slop_ns,
-                              int64_t *out_predicted_display_time_ns)
+                              int64_t *out_predicted_display_time_ns,
+                              int64_t *out_predicted_display_period_ns)
 {
 	COMP_TRACE_MARKER();
 
@@ -526,7 +533,8 @@ comp_target_calc_frame_pacing(struct comp_target *ct,
 	    out_wake_up_time_ns,            //
 	    out_desired_present_time_ns,    //
 	    out_present_slop_ns,            //
-	    out_predicted_display_time_ns); //
+	    out_predicted_display_time_ns,   //
+	    out_predicted_display_period_ns);
 }
 
 /*!
@@ -601,6 +609,12 @@ comp_target_update_timings(struct comp_target *ct)
 	COMP_TRACE_MARKER();
 
 	return ct->update_timings(ct);
+}
+
+static inline void
+comp_target_gpu_complete(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns)
+{
+	ct->gpu_complete(ct, frame_id, submit_ns, complete_ns);
 }
 
 /*!

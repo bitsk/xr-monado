@@ -101,6 +101,7 @@ struct comp_target_swapchain
 
 		//! Protected by event_thread lock.
 		uint64_t last_vblank_ns;
+		VkResult result;
 
 		//! Thread waiting on vblank_event_fence (first pixel out).
 		struct os_thread_helper event_thread;

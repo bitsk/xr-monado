@@ -251,7 +251,7 @@ compositor_init_vulkan(struct null_compositor *c)
 static bool
 compositor_init_pacing(struct null_compositor *c)
 {
-	xrt_result_t xret = u_pc_fake_create(c->settings.frame_interval_ns, os_monotonic_get_ns(), &c->upc);
+	xrt_result_t xret = u_pc_phase_create(c->settings.frame_interval_ns, os_monotonic_get_ns(), &c->upc);
 	if (xret != XRT_SUCCESS) {
 		NULL_ERROR(c, "Failed to create fake pacing helper!");
 		return false;

@@ -192,7 +192,11 @@ compositor_predict_frame(struct xrt_compositor *xc,
 
 	COMP_SPEW(c, "PREDICT_FRAME");
 
-	comp_target_update_timings(c->target);
+	VkResult timing_result = comp_target_update_timings(c->target);
+	if (timing_result != VK_SUCCESS) {
+		COMP_ERROR(c, "Updating display feedback: %s", vk_result_string(timing_result));
+		return XRT_ERROR_VULKAN;
+	}
 
 	assert(comp_frame_is_invalid_locked(&c->frame.waited));
 
@@ -207,7 +211,8 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	    &wake_up_time_ns,            //
 	    &desired_present_time_ns,    //
 	    &present_slop_ns,            //
-	    &predicted_display_time_ns); //
+	    &predicted_display_time_ns,   //
+	    out_predicted_display_period_ns);
 
 	c->frame.waited.id = frame_id;
 	c->frame.waited.desired_present_time_ns = desired_present_time_ns;
@@ -218,7 +223,6 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	*out_wake_time_ns = wake_up_time_ns;
 	*out_predicted_gpu_time_ns = desired_present_time_ns; // Not quite right but close enough.
 	*out_predicted_display_time_ns = predicted_display_time_ns;
-	*out_predicted_display_period_ns = c->frame_interval_ns;
 
 	return XRT_SUCCESS;
 }
