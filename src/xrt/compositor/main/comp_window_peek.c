@@ -220,7 +220,7 @@ comp_window_peek_create(struct comp_compositor *c)
 	w->width = width;
 	w->height = height;
 
-	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING);
+	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_USE_DISPLAY_PHASE);
 
 
 

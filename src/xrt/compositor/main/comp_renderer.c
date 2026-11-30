@@ -1098,7 +1098,11 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	comp_target_flush(ct);
 
-	comp_target_update_timings(ct);
+	VkResult res = comp_target_update_timings(ct);
+	if (res != VK_SUCCESS) {
+		VK_ERROR(vk, "Display feedback: %s", vk_result_string(res));
+		goto frame_failed;
+	}
 
 	if (r->acquired_buffer < 0) {
 		VkResult ret = renderer_acquire_swapchain_image(r, &wait_ns);
@@ -1108,7 +1112,11 @@ comp_renderer_draw(struct comp_renderer *r)
 		}
 	}
 
-	comp_target_update_timings(ct);
+	res = comp_target_update_timings(ct);
+	if (res != VK_SUCCESS) {
+		VK_ERROR(vk, "Display feedback: %s", vk_result_string(res));
+		goto frame_failed;
+	}
 
 	struct render_slot *slot = &r->slots[r->next_slot];
 	c->nr.frame = &slot->resources;
@@ -1141,7 +1149,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	struct render_gfx *render_g = &slot->gfx;
 	struct render_compute *render_c = &slot->compute;
 
-	VkResult res = VK_SUCCESS;
+	res = VK_SUCCESS;
 	if (use_compute) {
 		render_c->pass_count = 0;
 		if (!render_compute_init(render_c, &c->nr)) goto frame_failed;
@@ -1233,7 +1241,8 @@ comp_renderer_draw(struct comp_renderer *r)
 	} else if (present != VK_SUCCESS) {
 		VK_CHK_WITH_RET(present, "comp_target_present", XRT_ERROR_VULKAN);
 	}
-	comp_target_update_timings(ct);
+	res = comp_target_update_timings(ct);
+	VK_CHK_WITH_RET(res, "Display feedback after present", XRT_ERROR_VULKAN);
 	return xret;
 
 frame_failed:

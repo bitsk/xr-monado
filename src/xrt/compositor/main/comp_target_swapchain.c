@@ -342,35 +342,29 @@ done:
 	return true;
 }
 
-static void
+static VkResult
 do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 {
 	struct vk_bundle *vk = get_vk(cts);
-
-	if (!vk->has_GOOGLE_display_timing) {
-		return;
+	if (!vk->has_GOOGLE_display_timing || cts->swapchain.handle == VK_NULL_HANDLE) {
+		return VK_SUCCESS;
 	}
-
-	if (cts->swapchain.handle == VK_NULL_HANDLE) {
-		return;
-	}
-
 	uint32_t count = 0;
-	vk->vkGetPastPresentationTimingGOOGLE( //
-	    vk->device,                        //
-	    cts->swapchain.handle,             //
-	    &count,                            //
-	    NULL);                             //
-	if (count <= 0) {
-		return;
+	VkResult ret = vk->vkGetPastPresentationTimingGOOGLE(vk->device, cts->swapchain.handle, &count, NULL);
+	VK_CHK_AND_RET(ret, "vkGetPastPresentationTimingGOOGLE(count)");
+	if (count == 0) {
+		return VK_SUCCESS;
 	}
-
 	VkPastPresentationTimingGOOGLE *timings = U_TYPED_ARRAY_CALLOC(VkPastPresentationTimingGOOGLE, count);
-	vk->vkGetPastPresentationTimingGOOGLE( //
-	    vk->device,                        //
-	    cts->swapchain.handle,             //
-	    &count,                            //
-	    timings);                          //
+	if (timings == NULL) {
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
+	ret = vk->vkGetPastPresentationTimingGOOGLE(vk->device, cts->swapchain.handle, &count, timings);
+	if (ret != VK_SUCCESS && ret != VK_INCOMPLETE) {
+		free(timings);
+		VK_ERROR(vk, "vkGetPastPresentationTimingGOOGLE: %s", vk_result_string(ret));
+		return ret;
+	}
 	int64_t now_ns = os_monotonic_get_ns();
 	for (uint32_t i = 0; i < count; i++) {
 		u_pc_info(cts->upc,                       //
@@ -383,6 +377,7 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 	}
 
 	free(timings);
+	return VK_SUCCESS;
 }
 
 static VkResult
@@ -890,11 +885,13 @@ comp_target_swapchain_present(struct comp_target *ct,
 #endif
 
 
-	int64_t before_present_ns = os_monotonic_get_ns();
+#ifdef VK_KHR_present_wait
+	bool observe_present = vk->features.present_wait && debug_get_bool_option_a081_frame_timing();
+	int64_t before_present_ns = observe_present ? os_monotonic_get_ns() : 0;
+#endif
 	VkResult ret = comp_target_swapchain_queue_present(cts, present_queue, index, &present_info);
 #ifdef VK_KHR_present_wait
-	if ((ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) && vk->features.present_wait &&
-	    debug_get_bool_option_a081_frame_timing()) {
+	if ((ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) && observe_present) {
 		struct comp_target_image *image = &ct->images[index];
 		if (image->observed_present_id) {
 			fprintf(stderr, "COMP_PRESENT_UNOBSERVED id=%" PRIu64 " reason=image_reused\n",
@@ -1023,7 +1020,10 @@ comp_target_swapchain_update_timings(struct comp_target *ct)
 
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 
-	do_update_timings_google_display_timing(cts);
+	VkResult timing_result = do_update_timings_google_display_timing(cts);
+	if (timing_result != VK_SUCCESS) {
+		return timing_result;
+	}
 	if (debug_get_bool_option_a081_frame_timing() && cts->swapchain.handle != VK_NULL_HANDLE) {
 #if defined(VK_EXT_display_control) && defined(VK_EXT_display_surface_counter)
 		if (cts->surface.surface_counter_flags & VK_SURFACE_COUNTER_VBLANK_BIT_EXT) {

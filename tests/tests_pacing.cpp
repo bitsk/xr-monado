@@ -341,7 +341,7 @@ TEST_CASE("u_pacing_compositor_display_timing")
 	u_pc_destroy(&upc);
 }
 
-TEST_CASE("u_pacing_compositor_fake")
+TEST_CASE("u_pacing_compositor_phase")
 {
 	MockClock clock;
 	u_pacing_compositor *upc = nullptr;

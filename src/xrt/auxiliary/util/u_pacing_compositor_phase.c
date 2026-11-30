@@ -24,15 +24,6 @@
 #include <assert.h>
 #include <stdatomic.h>
 
-DEBUG_GET_ONCE_LOG_OPTION(log_level_fake, "U_PACING_COMPOSITOR_FAKE_LOG", U_LOGGING_INFO)
-
-#define UPC_LOG_T(...) U_LOG_IFL_T(debug_get_log_option_log_level_fake(), __VA_ARGS__)
-#define UPC_LOG_D(...) U_LOG_IFL_D(debug_get_log_option_log_level_fake(), __VA_ARGS__)
-#define UPC_LOG_I(...) U_LOG_IFL_I(debug_get_log_option_log_level_fake(), __VA_ARGS__)
-#define UPC_LOG_W(...) U_LOG_IFL_W(debug_get_log_option_log_level_fake(), __VA_ARGS__)
-#define UPC_LOG_E(...) U_LOG_IFL_E(debug_get_log_option_log_level_fake(), __VA_ARGS__)
-
-
 /*
  *
  * Structs and defines.
@@ -233,7 +224,7 @@ print_and_reset(struct phase_timing *ft)
 	u_pp(dg, "\n");
 	u_ls_ns_print_and_reset(&ft->total_frame, dg);
 
-	UPC_LOG_I("%s", sink.buffer);
+	U_LOG_I("%s", sink.buffer);
 }
 
 static void
@@ -385,10 +376,8 @@ pc_info(struct u_pacing_compositor *upc,
         int64_t present_margin_ns,
         int64_t when_ns)
 {
-	/*
-	 * The compositor might call this function because it selected the
-	 * fake timing code even tho displaying timing is available.
-	 */
+	struct phase_timing *ft = phase_timing(upc);
+	ft->last_present_time_ns = MAX(ft->last_present_time_ns, actual_present_time_ns);
 }
 
 static void
@@ -519,7 +508,7 @@ u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pa
 	// Return value.
 	*out_upc = &ft->base;
 
-	UPC_LOG_I("Display phase pacer, scanout period %.4f ms", time_ns_to_ms_f(estimated_frame_period_ns));
+	U_LOG_I("Display phase pacer, scanout period %.4f ms", time_ns_to_ms_f(estimated_frame_period_ns));
 
 	return XRT_SUCCESS;
 }

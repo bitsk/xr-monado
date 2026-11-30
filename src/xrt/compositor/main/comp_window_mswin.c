@@ -380,7 +380,7 @@ comp_window_mswin_create(struct comp_compositor *c)
 	}
 
 	// The display timing code hasn't been tested on Windows and may be broken.
-	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING);
+	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_USE_DISPLAY_PHASE);
 
 	w->base.base.name = "MS Windows";
 	w->base.display = VK_NULL_HANDLE;
