@@ -96,10 +96,10 @@ private:
         void publish() {
             auto index=index_.load();if (index==vr::k_unTrackedDeviceIndexInvalid) return;
             auto source=pair_.switch_.source();auto h=source==XRInputSwitch::Hands?pair_.client_.get(hand_):std::nullopt;
-            auto physical=source==XRInputSwitch::Controllers && pair_.physical_anchors_valid_?pair_.controllers_.inputs(hand_):A081ControllerPosePair::Inputs{};
+            auto physical=source==XRInputSwitch::Controllers?pair_.controllers_.inputs(hand_):A081ControllerPosePair::Inputs{};
             auto input=vr::VRDriverInput();
             const auto now=uint64_t(os_monotonic_get_ns());
-            bool valid=h.has_value()||(source==XRInputSwitch::Controllers&&pair_.physical_anchors_valid_&&pair_.controllers_.controls_valid(hand_));
+            bool valid=h.has_value()||(source==XRInputSwitch::Controllers&&pair_.controllers_.controls_valid(hand_));
             if(generation_!=pair_.switch_.generation()){
                 generation_=pair_.switch_.generation();gate_.reset();last_skeleton_=0;pending_mask_=0;
                 if(pair_.switch_.button_takeover()){
@@ -162,10 +162,11 @@ public:
         if (!requested()) return true;
         if (!native_head || !client_.configure(std::getenv("XR_HAND_STATE_SOCKET"))) return false;
         // Optical hand grip/aim are measured by the hand producer and do not
-        // depend on a physical controller's model geometry. Missing anchors
-        // disable that source; never publish zero/borrowed controller offsets.
+        // depend on a physical controller's model geometry. Physical buttons
+        // are also independent of grip/aim calibration. Missing anchors keep
+        // physical poses invalid while the shared input path remains live.
         physical_anchors_valid_=load_physical_anchors();
-        if(physical_anchors_valid_ && !controllers_.configure(native_head,false))return false;
+        if(!controllers_.configure(native_head,false))return false;
         ovrd_log("XR_HAND_INPUT controller_aim_available=%d reason=%s\n",physical_anchors_valid_,
             physical_anchors_valid_?"calibrated_geometry":"physical_controller_geometry_unavailable");
         enabled_=vr::VRServerDriverHost()->TrackedDeviceAdded(left_.serial(),vr::TrackedDeviceClass_Controller,&left_) && vr::VRServerDriverHost()->TrackedDeviceAdded(right_.serial(),vr::TrackedDeviceClass_Controller,&right_);
@@ -173,7 +174,7 @@ public:
     }
     void frame() {
         if (!enabled_) return;
-        if(physical_anchors_valid_)controllers_.frame(false);
+        controllers_.frame(false);
         client_.update();
         bool cp[2]={physical_anchors_valid_&&controllers_.pose(0).poseIsValid,physical_anchors_valid_&&controllers_.pose(1).poseIsValid};bool hp[2]={client_.get(0).has_value(),client_.get(1).has_value()};
         const auto now=uint64_t(os_monotonic_get_ns());

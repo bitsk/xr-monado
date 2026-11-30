@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr32) unstable; urgency=medium
+
+  * Keep physical buttons available without controller aim calibration.
+
+ -- bits <bigbits@hackx.cc>  Mon, 30 Nov 2026 14:54:03 +0800
+
 monado-xr (25.0.0+xr31) unstable; urgency=medium
 
   * Format continuous pose samples only during diagnostic recording.

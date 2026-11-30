@@ -160,8 +160,10 @@ public:
         if (!requested || !*requested) return true; // baseline HMD-only path
         const char *profile = std::getenv("A081_CONTROLLER_POSE_PROFILE");
         const auto board = qiyu_selected_profile();
+        const char *prefix = board && !std::strcmp(board->device, "vr700")
+            ? "/run/xr-vr700-controller-pose-" : "/run/a081-controller-pose-";
         if (!native_head || !board || !profile || std::strcmp(profile, "openvr-head-raw-v1") ||
-            std::strncmp(requested, "/run/a081-controller-pose-", 26) ||
+            std::strncmp(requested, prefix, std::strlen(prefix)) ||
             std::strlen(requested) >= sizeof(path) || std::strstr(requested, "/../")) {
             ovrd_log("A081 controller pose refused: matching Qiyu HMD, private /run socket and explicit profile required\n");
             return false;
