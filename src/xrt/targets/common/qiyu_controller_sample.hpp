@@ -24,32 +24,39 @@ static constexpr uint32_t button_face0 = 0x10, button_face1 = 0x20, button_syste
 static constexpr uint32_t touch_joystick = 1, touch_trigger = 2, touch_face1 = 4, touch_face0 = 8;
 static constexpr float trigger_full = 9, grip_full = 10;
 
-inline bool accept(Sample (&samples)[2], uint64_t &session, const a081_controller_pose_packet &p, uint64_t now)
+// A null error means the record was consumed. An aged record still advances
+// sequence ordering, but cannot activate an input or refresh the sample time.
+inline const char *consume_packet(Sample (&samples)[2], uint64_t &session,
+                                  const a081_controller_pose_packet &p, uint64_t now)
 {
-    if (p.magic != A081_CONTROLLER_POSE_MAGIC || p.version != A081_CONTROLLER_POSE_VERSION ||
-        p.bytes != sizeof(p) || p.hand > 1 || !p.session_id || !p.sequence ||
-        (p.flags & ~A081_CONTROLLER_POSE_KNOWN_FLAGS) ||
-        (p.controls & 0xe0f0000fu) || (p.joystick & 0xffff0000u) ||
-        p.coordinate_profile > A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW ||
-        !p.send_monotonic_ns || p.send_monotonic_ns > now ||
-        now - p.send_monotonic_ns >= A081_CONTROLLER_POSE_MAX_AGE_NS || !std::isfinite(p.confidence)) return false;
-    for (float v : p.position) if (!std::isfinite(v)) return false;
-    for (float v : p.orientation_xyzw) if (!std::isfinite(v)) return false;
-    if ((p.flags & A081_CONTROLLER_CLOCK_VALID) && (!p.sample_monotonic_ns ||
-        p.sample_monotonic_ns > p.send_monotonic_ns)) return false;
+    if (p.magic != A081_CONTROLLER_POSE_MAGIC) return "magic";
+    if (p.version != A081_CONTROLLER_POSE_VERSION) return "version";
+    if (p.bytes != sizeof(p)) return "record size";
+    if (p.hand > 1) return "hand";
+    if (!p.session_id || (session && session != p.session_id)) return "session id";
+    if (p.flags & ~A081_CONTROLLER_POSE_KNOWN_FLAGS) return "unknown flags";
+    if ((p.controls & 0xe0f0000fu) || (p.joystick & 0xffff0000u)) return "reserved control bits";
+    if (p.coordinate_profile > A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW) return "coordinate profile";
+    if (!p.send_monotonic_ns || p.send_monotonic_ns > now) return "send clock";
+    if (!std::isfinite(p.confidence)) return "confidence";
+    for (float v : p.position) if (!std::isfinite(v)) return "position";
+    for (float v : p.orientation_xyzw) if (!std::isfinite(v)) return "orientation";
+    if ((p.flags & A081_CONTROLLER_CLOCK_VALID) &&
+        (!p.sample_monotonic_ns || p.sample_monotonic_ns > p.send_monotonic_ns)) return "sample clock";
     Sample &s = samples[p.hand];
-    if ((session && session != p.session_id) || p.sequence <= s.packet.sequence ||
-        ((p.flags & A081_CONTROLLER_CLOCK_VALID) && (s.packet.flags & A081_CONTROLLER_CLOCK_VALID) &&
-         p.sample_monotonic_ns < s.packet.sample_monotonic_ns)) return false;
+    if (p.sequence <= s.packet.sequence) return "sequence";
+    if ((p.flags & s.packet.flags & A081_CONTROLLER_CLOCK_VALID) &&
+        p.sample_monotonic_ns < s.packet.sample_monotonic_ns) return "sample clock reversal";
+    const bool fresh = now - p.send_monotonic_ns < A081_CONTROLLER_POSE_MAX_AGE_NS;
     session = p.session_id;
     float norm_squared = 0;
     for (float value : p.orientation_xyzw) norm_squared += value * value;
-    s.trackable = (p.flags & A081_CONTROLLER_POSE_REQUIRED_FLAGS) == A081_CONTROLLER_POSE_REQUIRED_FLAGS &&
+    s.trackable = fresh && (p.flags & A081_CONTROLLER_POSE_REQUIRED_FLAGS) == A081_CONTROLLER_POSE_REQUIRED_FLAGS &&
                   p.coordinate_profile == A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW && p.confidence >= .1f &&
                   std::fabs(norm_squared - 1.f) < .01f;
     s.packet = p;
-    s.received_ns = now;
-    return true;
+    s.received_ns = fresh ? now : 0;
+    return nullptr;
 }
 
 inline Inputs inputs(const Sample &sample, uint64_t now)

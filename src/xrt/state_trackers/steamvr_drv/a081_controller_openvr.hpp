@@ -283,7 +283,7 @@ private:
     bool consume(const a081_controller_pose_packet &p, uint64_t now)
     {
         std::lock_guard<std::mutex> lock(mutex);
-        return qiyu::accept(samples, session, p, now);
+        return qiyu::consume_packet(samples, session, p, now) == nullptr;
     }
 public:
     vr::DriverPose_t pose(unsigned hand)

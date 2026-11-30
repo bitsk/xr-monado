@@ -16,22 +16,63 @@ TEST_CASE("Qiyu accepts separate hand sequences and ages Nordic controls indepen
 	p.flags = A081_CONTROLLER_CONNECTED | A081_CONTROLLER_CONTROLS_VALID;
 	p.send_monotonic_ns = now;
 	p.controls = (A081_CONTROLLER_CONTROLS_MODE1 << 24) | (9u << 12) | 0x10u;
-	REQUIRE(qiyu::accept(hands, session, p, now));
+	REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
 	CHECK(qiyu::inputs(hands[0], now).trigger_value == 1);
 	CHECK(qiyu::inputs(hands[0], now).face0_click);
 	CHECK_FALSE(qiyu::tracked_pose(hands[0], now));
-	CHECK_FALSE(qiyu::accept(hands, session, p, now));
+	CHECK(qiyu::consume_packet(hands, session, p, now) != nullptr);
 	p.hand = 1;
 	p.flags = A081_CONTROLLER_POSE_REQUIRED_FLAGS;
 	p.coordinate_profile = A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW;
 	p.sample_monotonic_ns = now;
 	p.confidence = 1;
 	p.orientation_xyzw[3] = 1;
-	REQUIRE(qiyu::accept(hands, session, p, now));
+	REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
 	CHECK(qiyu::tracked_pose(hands[1], now));
 	CHECK_FALSE(qiyu::inputs(hands[1], now).face0_click);
 	CHECK_FALSE(qiyu::tracked_pose(hands[1], now + A081_CONTROLLER_POSE_MAX_AGE_NS));
 	CHECK(qiyu::inputs(hands[0], now + A081_CONTROLLER_POSE_MAX_AGE_NS).trigger_value == 0);
+}
+
+TEST_CASE("Qiyu drains aged SDK measurements and accepts the next fresh controller frame")
+{
+    constexpr uint64_t now = 1000000000;
+    qiyu::Sample hands[2]{};
+    uint64_t session = 0;
+    a081_controller_pose_packet p{};
+    p.magic = A081_CONTROLLER_POSE_MAGIC;
+    p.version = A081_CONTROLLER_POSE_VERSION;
+    p.bytes = sizeof(p);
+    p.session_id = 3;
+    p.sequence = 11;
+    p.flags = A081_CONTROLLER_POSE_REQUIRED_FLAGS | A081_CONTROLLER_CONTROLS_VALID;
+    p.coordinate_profile = A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW;
+    p.controls = (A081_CONTROLLER_CONTROLS_MODE1 << 24) | 0x10;
+    p.confidence = 1;
+    p.orientation_xyzw[3] = 1;
+    p.send_monotonic_ns = p.sample_monotonic_ns = now - A081_CONTROLLER_POSE_MAX_AGE_NS;
+    REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
+    CHECK(hands[0].received_ns == 0);
+    CHECK_FALSE(qiyu::tracked_pose(hands[0], now));
+    CHECK_FALSE(qiyu::inputs(hands[0], now).face0_click);
+    REQUIRE(qiyu::consume_packet(hands, session, p, now) != nullptr);
+    ++p.sequence;
+    p.flags |= 0x80;
+    CHECK(qiyu::consume_packet(hands, session, p, now) != nullptr);
+    p.flags &= ~0x80u;
+    p.send_monotonic_ns = now + 1;
+    CHECK(qiyu::consume_packet(hands, session, p, now) != nullptr);
+    p.send_monotonic_ns = p.sample_monotonic_ns = now;
+    REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
+    CHECK(qiyu::tracked_pose(hands[0], now));
+    CHECK(qiyu::inputs(hands[0], now).face0_click);
+    ++p.sequence;
+    p.flags = 0;
+    p.sample_monotonic_ns = 0;
+    p.orientation_xyzw[3] = 0;
+    REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
+    CHECK_FALSE(qiyu::tracked_pose(hands[0], now));
+    CHECK_FALSE(qiyu::inputs(hands[0], now).face0_click);
 }
 
 TEST_CASE("Qiyu composes the accepted local ray origin after the SDK forward correction")

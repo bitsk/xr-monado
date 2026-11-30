@@ -9,6 +9,7 @@
 #include "qiyu_hmd_profile.h"
 #include <atomic>
 #include <cerrno>
+#include <cinttypes>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -49,10 +50,26 @@ struct Pair {
             ssize_t bytes = recv(fd, &packet, sizeof(packet), MSG_TRUNC | MSG_DONTWAIT);
             if (bytes < 0 && errno == EINTR) continue;
             if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            if (bytes != sizeof(packet) || !qiyu::accept(samples, session, packet, os_monotonic_get_ns())) {
-                U_LOG_E("Controller relay transport or packet error: bytes=%zd errno=%d", bytes, bytes < 0 ? errno : 0);
+            if (bytes != sizeof(packet)) {
+                U_LOG_E("Controller relay transport: bytes=%zd errno=%d", bytes, bytes < 0 ? errno : 0);
                 broken = true;
                 return XRT_ERROR_IPC_FAILURE;
+            }
+            const uint64_t now = os_monotonic_get_ns();
+            const bool first = session == 0;
+            const char *error = qiyu::consume_packet(samples, session, packet, now);
+            if (error) {
+                U_LOG_E("Controller packet rejected: %s hand=%u seq=%" PRIu64 " flags=%#x send=%" PRIu64
+                        " sample=%" PRIu64 " now=%" PRIu64, error, packet.hand, packet.sequence,
+                        packet.flags, packet.send_monotonic_ns, packet.sample_monotonic_ns, now);
+                broken = true;
+                return XRT_ERROR_IPC_FAILURE;
+            }
+            if (first) {
+                U_LOG_I("Controller first packet: hand=%u seq=%" PRIu64 " age_ns=%" PRIu64
+                        " flags=%#x fresh=%d tracked=%d", packet.hand, packet.sequence,
+                        now - packet.send_monotonic_ns, packet.flags, samples[packet.hand].received_ns != 0,
+                        samples[packet.hand].trackable);
             }
         }
         out = samples[side];
