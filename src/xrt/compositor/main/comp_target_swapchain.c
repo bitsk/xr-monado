@@ -54,64 +54,60 @@ get_vk(struct comp_target_swapchain *cts)
 	return &cts->base.c->base.vk;
 }
 
-static void
-destroy_old(struct comp_target_swapchain *cts, VkSwapchainKHR old)
+struct retired_swapchain
 {
-	struct vk_bundle *vk = get_vk(cts);
+	VkSwapchainKHR handle;
+	struct comp_target_image *images;
+	uint32_t count;
+	VkSemaphore acquire;
+	struct retired_swapchain *next;
+};
 
-	if (old != VK_NULL_HANDLE) {
-		vk->vkDestroySwapchainKHR(vk->device, old, NULL);
+static void
+destroy_swapchain(struct vk_bundle *vk, VkSwapchainKHR handle, struct comp_target_image *images, uint32_t count,
+                  VkSemaphore acquire)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		vk->vkDestroyImageView(vk->device, images[i].view, NULL);
+		vk->vkDestroySemaphore(vk->device, images[i].present_wait, NULL);
 	}
+	free(images);
+	vk->vkDestroySemaphore(vk->device, acquire, NULL);
+	vk->vkDestroySwapchainKHR(vk->device, handle, NULL);
 }
 
 static void
-destroy_image_views(struct comp_target_swapchain *cts)
+destroy_retired(struct comp_target_swapchain *cts)
 {
-	if (cts->base.images == NULL) {
-		return;
+	while (cts->swapchain.retired != NULL) {
+		struct retired_swapchain *old = cts->swapchain.retired;
+		cts->swapchain.retired = old->next;
+		destroy_swapchain(get_vk(cts), old->handle, old->images, old->count, old->acquire);
+		free(old);
 	}
-
-	struct vk_bundle *vk = get_vk(cts);
-
-	for (uint32_t i = 0; i < cts->base.image_count; i++) {
-		if (cts->base.images[i].view == VK_NULL_HANDLE) {
-			continue;
-		}
-
-		vk->vkDestroyImageView(vk->device, cts->base.images[i].view, NULL);
-		cts->base.images[i].view = VK_NULL_HANDLE;
-	}
-
-	free(cts->base.images);
-	cts->base.images = NULL;
 }
 
-static void
+static VkResult
 create_image_views(struct comp_target_swapchain *cts)
 {
 	struct vk_bundle *vk = get_vk(cts);
 	uint32_t image_count = 0;
 	VkImage *images = NULL;
-	VkResult ret;
+	VkResult ret = vk_enumerate_swapchain_images(vk, cts->swapchain.handle, &image_count, &images);
+	VK_CHK_AND_RET(ret, "vk_enumerate_swapchain_images");
 
-	// Destroy old images first.
-	destroy_image_views(cts);
-
-	ret = vk_enumerate_swapchain_images( //
-	    vk,                              // vk_bundle
-	    cts->swapchain.handle,           // swapchain
-	    &image_count,                    // out_image_count
-	    &images);                        // out_images
-	VK_CHK_WITH_GOTO(ret, "vk_enumerate_swapchain_images", err);
-
-
-	/*
-	 * Create image views.
-	 */
-
+	cts->base.images = U_TYPED_ARRAY_CALLOC(struct comp_target_image, image_count);
+	if (!cts->base.images) {
+		free(images);
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
 	cts->base.image_count = image_count;
-	cts->base.images = U_TYPED_ARRAY_CALLOC(struct comp_target_image, cts->base.image_count);
-
+	VkSemaphoreCreateInfo semaphore = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+	ret = vk->vkCreateSemaphore(vk->device, &semaphore, NULL, &cts->base.semaphores.present_complete);
+	if (ret != VK_SUCCESS) {
+		free(images);
+		return ret;
+	}
 	VkImageSubresourceRange subresource_range = {
 	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
 	    .baseMipLevel = 0,
@@ -122,7 +118,7 @@ create_image_views(struct comp_target_swapchain *cts)
 
 	for (uint32_t i = 0; i < cts->base.image_count; i++) {
 		cts->base.images[i].handle = images[i];
-		vk_create_view(                 //
+		ret = vk_create_view(           //
 		    vk,                         // vk_bundle
 		    cts->base.images[i].handle, // image
 		    VK_IMAGE_VIEW_TYPE_2D,      // type
@@ -130,16 +126,18 @@ create_image_views(struct comp_target_swapchain *cts)
 		    subresource_range,          // subresource_range
 		    &cts->base.images[i].view); // out_view
 
-
+		if (ret != VK_SUCCESS) {
+			break;
+		}
+		// The presentation engine releases this binary semaphore when this same image is reacquired.
+		ret = vk->vkCreateSemaphore(vk->device, &semaphore, NULL, &cts->base.images[i].present_wait);
+		if (ret != VK_SUCCESS) {
+			break;
+		}
 		VK_NAME_IMAGE_VIEW(vk, cts->base.images[i].view, "comp_target_swapchain image view");
 	}
-
 	free(images);
-
-	return;
-
-err:
-	cts->base.image_count = 0;
+	return ret;
 }
 
 static VkExtent2D
@@ -583,59 +581,7 @@ create_vblank_event_thread(struct comp_target *ct)
 }
 #endif
 
-static void
-target_fini_semaphores(struct comp_target_swapchain *cts)
-{
-	struct vk_bundle *vk = get_vk(cts);
-
-	if (cts->base.semaphores.present_complete != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, cts->base.semaphores.present_complete, NULL);
-		cts->base.semaphores.present_complete = VK_NULL_HANDLE;
-	}
-
-	if (cts->base.semaphores.render_complete != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, cts->base.semaphores.render_complete, NULL);
-		cts->base.semaphores.render_complete = VK_NULL_HANDLE;
-	}
-}
-
-static void
-target_init_semaphores(struct comp_target_swapchain *cts)
-{
-	struct vk_bundle *vk = get_vk(cts);
-	VkResult ret;
-
-	target_fini_semaphores(cts);
-
-	VkSemaphoreCreateInfo info = {
-	    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-	};
-
-	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.present_complete);
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_result_string(ret));
-	}
-
-	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.present_complete,
-	                  "comp_target_swapchain semaphore present complete");
-
-	cts->base.semaphores.render_complete_is_timeline = false;
-	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.render_complete);
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_result_string(ret));
-	}
-
-	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.render_complete, "comp_target_swapchain semaphore render complete");
-}
-
-
-/*
- *
- * Member functions.
- *
- */
-
-static void
+static VkResult
 comp_target_swapchain_create_images(struct comp_target *ct,
                                     const struct comp_target_create_images_info *create_info,
                                     struct vk_bundle_queue *present_queue)
@@ -659,14 +605,25 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	// if we have the present wait extension, mark it as supported now
 	ct->wait_for_present_supported = vk->has_KHR_present_wait && debug_get_bool_option_use_present_wait();
 
-	// Free old image views.
-	destroy_image_views(cts);
-
-	target_init_semaphores(cts);
-
 	VkSwapchainKHR old_swapchain_handle = cts->swapchain.handle;
-
+	if (old_swapchain_handle != VK_NULL_HANDLE) {
+		struct retired_swapchain *old = U_TYPED_CALLOC(struct retired_swapchain);
+		if (!old) {
+			return VK_ERROR_OUT_OF_HOST_MEMORY;
+		}
+		*old = (struct retired_swapchain){
+		    .handle = old_swapchain_handle,
+		    .images = cts->base.images,
+		    .count = cts->base.image_count,
+		    .acquire = cts->base.semaphores.present_complete,
+		    .next = cts->swapchain.retired,
+		};
+		cts->swapchain.retired = old;
+	}
+	cts->swapchain.first_image = -1;
+	cts->base.images = NULL;
 	cts->base.image_count = 0;
+	cts->base.semaphores = (struct comp_target_semaphores){0};
 	cts->swapchain.handle = VK_NULL_HANDLE;
 	cts->present_mode = create_info->present_mode;
 	cts->preferred.color_space = create_info->color_space;
@@ -681,8 +638,7 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	ret = vk_surface_info_fill_in(vk, &info, cts->surface.handle);
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "vk_surface_info_fill_in: %s", vk_result_string(ret));
-		destroy_old(cts, old_swapchain_handle);
-		return;
+		return ret;
 	}
 
 	// Can we create swapchains from the surface on this device and queue.
@@ -759,7 +715,7 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 		composite_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
 	} else {
 		COMP_ERROR(ct->c, "Unsupported composite alpha");
-		goto error_print_and_free;
+		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
 	/*
@@ -795,12 +751,10 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	// Everything decided and logged, do the creation.
 	ret = vk->vkCreateSwapchainKHR(vk->device, &swapchain_info, NULL, &cts->swapchain.handle);
 
-	// Always destroy the old.
-	destroy_old(cts, old_swapchain_handle);
 
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(ct->c, "vkCreateSwapchainKHR: %s", vk_result_string(ret));
-		return;
+		return ret;
 	}
 
 	VK_NAME_SWAPCHAIN(vk, cts->swapchain.handle, "comp_target_swapchain swapchain");
@@ -816,7 +770,8 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	cts->base.final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	cts->base.surface_transform = surface_caps.currentTransform;
 
-	create_image_views(cts);
+	ret = create_image_views(cts);
+	VK_CHK_AND_RET(ret, "create_image_views");
 
 #ifdef VK_EXT_display_control
 	if (!check_surface_counter_caps(ct, vk, cts)) {
@@ -837,12 +792,12 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 #endif
 
 	// Done now.
-	return;
+	return VK_SUCCESS;
 
 error_print_and_free:
 	vk_print_surface_info(vk, &info, U_LOGGING_ERROR);
-	destroy_old(cts, old_swapchain_handle);
 	vk_surface_info_destroy(&info);
+	return ret != VK_SUCCESS ? ret : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static bool
@@ -863,13 +818,34 @@ comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t *out_i
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
-	return vk->vkAcquireNextImageKHR(          //
-	    vk->device,                            // device
-	    cts->swapchain.handle,                 // swapchain
-	    UINT64_MAX,                            // timeout
-	    cts->base.semaphores.present_complete, // semaphore
-	    VK_NULL_HANDLE,                        // fence
-	    out_index);                            // pImageIndex
+	// Reacquiring an image in the new swapchain, after it was presented once, proves
+	// the old presentations finished. Only recreation needs this host-side acquire fence.
+	VkFence reclaim = VK_NULL_HANDLE;
+	if (cts->swapchain.retired) {
+		if (!cts->swapchain.reacquire_fence) {
+			VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+			VkResult ret = vk->vkCreateFence(vk->device, &info, NULL, &cts->swapchain.reacquire_fence);
+			VK_CHK_AND_RET(ret, "vkCreateFence(retired swapchain)");
+		}
+		reclaim = cts->swapchain.reacquire_fence;
+	}
+	VkResult ret = vk->vkAcquireNextImageKHR(vk->device, cts->swapchain.handle, UINT64_MAX,
+	                                          ct->semaphores.present_complete, reclaim, out_index);
+	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
+		if (reclaim != VK_NULL_HANDLE) {
+			VkResult wait = vk->vkWaitForFences(vk->device, 1, &reclaim, VK_TRUE, UINT64_MAX);
+			VK_CHK_AND_RET(wait, "vkWaitForFences(retired swapchain)");
+			wait = vk->vkResetFences(vk->device, 1, &reclaim);
+			VK_CHK_AND_RET(wait, "vkResetFences(retired swapchain)");
+			if (cts->swapchain.first_image == -1) {
+				cts->swapchain.first_image = (int32_t)*out_index;
+			} else if ((uint32_t)cts->swapchain.first_image == *out_index) {
+				destroy_retired(cts);
+			}
+		}
+		ct->semaphores.render_complete = ct->images[*out_index].present_wait;
+	}
+	return ret;
 }
 
 static VkResult
@@ -1107,15 +1083,10 @@ comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 		cts->vblank.thread_running = false;
 	}
 
-	destroy_image_views(cts);
-
-	if (cts->swapchain.handle != VK_NULL_HANDLE) {
-		vk->vkDestroySwapchainKHR( //
-		    vk->device,            // device
-		    cts->swapchain.handle, // swapchain
-		    NULL);                 //
-		cts->swapchain.handle = VK_NULL_HANDLE;
-	}
+	vk->vkDestroyFence(vk->device, cts->swapchain.reacquire_fence, NULL);
+	destroy_retired(cts);
+	destroy_swapchain(vk, cts->swapchain.handle, cts->base.images, cts->base.image_count,
+	                  cts->base.semaphores.present_complete);
 
 	if (cts->surface.handle != VK_NULL_HANDLE) {
 		vk->vkDestroySurfaceKHR( //
@@ -1125,7 +1096,6 @@ comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 		cts->surface.handle = VK_NULL_HANDLE;
 	}
 
-	target_fini_semaphores(cts);
 
 	u_pc_destroy(&cts->upc);
 }

@@ -63,6 +63,7 @@ struct comp_target_image
 {
 	VkImage handle;
 	VkImageView view;
+	VkSemaphore present_wait;
 };
 
 /*!
@@ -195,7 +196,7 @@ struct comp_target
 	 *
 	 * @pre @ref check_ready returns true
 	 */
-	void (*create_images)(struct comp_target *ct,
+	VkResult (*create_images)(struct comp_target *ct,
 	                      const struct comp_target_create_images_info *create_info,
 	                      struct vk_bundle_queue *present_queue);
 
@@ -407,14 +408,14 @@ comp_target_check_ready(struct comp_target *ct)
  * @public @memberof comp_target
  * @ingroup comp_main
  */
-static inline void
+static inline VkResult
 comp_target_create_images(struct comp_target *ct,
                           const struct comp_target_create_images_info *create_info,
                           struct vk_bundle_queue *present_queue)
 {
 	COMP_TRACE_MARKER();
 
-	ct->create_images(ct, create_info, present_queue);
+	return ct->create_images(ct, create_info, present_queue);
 }
 
 /*!

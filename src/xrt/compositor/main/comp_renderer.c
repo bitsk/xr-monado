@@ -138,6 +138,7 @@ struct comp_renderer
 
 	//! Index of the current buffer/image
 	int32_t acquired_buffer;
+	bool acquired_suboptimal;
 
 	//! Which buffer was last submitted and has a fence pending.
 	int32_t fenced_buffer;
@@ -174,17 +175,6 @@ struct comp_renderer
  * Functions.
  *
  */
-
-static void
-renderer_wait_queue_idle(struct comp_renderer *r)
-{
-	COMP_TRACE_MARKER();
-	struct vk_bundle *vk = &r->c->base.vk;
-
-	vk_queue_lock(vk->main_queue);
-	vk->vkQueueWaitIdle(vk->main_queue->queue);
-	vk_queue_unlock(vk->main_queue);
-}
 
 static void
 calc_viewport_data(struct comp_renderer *r,
@@ -533,13 +523,7 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 
 	COMP_DEBUG(c, "Creating images and renderings (force_recreate: %s).", force_recreate ? "true" : "false");
 
-	/*
-	 * This makes sure that any pending command buffer has completed
-	 * and all resources referred by it can now be manipulated. This
-	 * make sure that validation doesn't complain. This is done
-	 * during resize so isn't time critical.
-	 */
-	renderer_wait_queue_idle(r);
+	assert(r->fenced_buffer < 0);
 
 	// Make we sure we destroy all dependent things before creating new images.
 	renderer_close_renderings_and_fences(r);
@@ -571,7 +555,11 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 		info.formats[info.format_count++] = r->c->settings.formats[i];
 	}
 
-	comp_target_create_images(target, &info, r->c->base.vk.main_queue);
+	VkResult ret = comp_target_create_images(target, &info, r->c->base.vk.main_queue);
+	if (ret != VK_SUCCESS) {
+		COMP_ERROR(c, "comp_target_create_images: %s", vk_result_string(ret));
+		return false;
+	}
 
 	bool pre_rotate = false;
 	if (target->surface_transform & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
@@ -633,13 +621,13 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	}
 }
 
-static void
+static VkResult
 renderer_wait_for_last_fence(struct comp_renderer *r)
 {
 	COMP_TRACE_MARKER();
 
 	if (r->fenced_buffer < 0) {
-		return;
+		return VK_SUCCESS;
 	}
 
 	struct vk_bundle *vk = &r->c->base.vk;
@@ -647,10 +635,11 @@ renderer_wait_for_last_fence(struct comp_renderer *r)
 
 	ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, UINT64_MAX);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_result_string(ret));
+		return ret;
 	}
 
 	r->fenced_buffer = -1;
+	return VK_SUCCESS;
 }
 
 static XRT_CHECK_RESULT VkResult
@@ -665,12 +654,6 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	assert(frame_id >= 0);
 
 
-	/*
-	 * Wait for previous frame's work to complete.
-	 */
-
-	// Wait for the last fence, if any.
-	renderer_wait_for_last_fence(r);
 	assert(r->fenced_buffer < 0);
 
 	assert(r->acquired_buffer >= 0);
@@ -725,7 +708,7 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	return ret;
 }
 
-static void
+static VkResult
 renderer_acquire_swapchain_image(struct comp_renderer *r)
 {
 	COMP_TRACE_MARKER();
@@ -736,48 +719,37 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 	assert(r->acquired_buffer < 0);
 
 	if (!renderer_ensure_images_and_renderings(r, false)) {
-		// Not ready yet.
-		return;
+		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 	ret = comp_target_acquire(r->c->target, &buffer_index);
-
-	if ((ret == VK_ERROR_OUT_OF_DATE_KHR) || (ret == VK_SUBOPTIMAL_KHR)) {
-		COMP_DEBUG(r->c, "Received %s.", vk_result_string(ret));
-
+	if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
 		if (!renderer_ensure_images_and_renderings(r, true)) {
-			// Failed on force recreate.
-			COMP_ERROR(r->c,
-			           "renderer_acquire_swapchain_image: comp_target_acquire was out of date, force "
-			           "re-create image and renderings failed. Probably the target disappeared.");
-			return;
+			return VK_ERROR_INITIALIZATION_FAILED;
 		}
-
-		/* Acquire image again to silence validation error */
 		ret = comp_target_acquire(r->c->target, &buffer_index);
-		if (ret != VK_SUCCESS) {
-			COMP_ERROR(r->c, "comp_target_acquire: %s", vk_result_string(ret));
-		}
-	} else if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "comp_target_acquire: %s", vk_result_string(ret));
 	}
-
+	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
+		return ret;
+	}
+	r->acquired_suboptimal = ret == VK_SUBOPTIMAL_KHR;
 	r->acquired_buffer = buffer_index;
+	return VK_SUCCESS;
 }
 
-static void
+static VkResult
 renderer_resize(struct comp_renderer *r)
 {
 	if (!comp_target_check_ready(r->c->target)) {
 		// Can't create images right now.
 		// Just close any existing renderings.
 		renderer_close_renderings_and_fences(r);
-		return;
+		return VK_SUCCESS;
 	}
 	// Force recreate.
-	renderer_ensure_images_and_renderings(r, true);
+	return renderer_ensure_images_and_renderings(r, true) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
-static void
+static VkResult
 renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_present_time_ns, uint64_t present_slop_ns)
 {
 	COMP_TRACE_MARKER();
@@ -796,22 +768,17 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
 	    present_slop_ns);             //
 	r->acquired_buffer = -1;
 
-	if (ret == VK_ERROR_OUT_OF_DATE_KHR || ret == VK_SUBOPTIMAL_KHR) {
-		renderer_resize(r);
-		return;
-	}
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "vk_swapchain_present: %s", vk_result_string(ret));
-	}
+	return ret;
 }
 
-static void
+static VkResult
 renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time_ns)
 {
 	struct comp_compositor *c = r->c;
+	struct vk_bundle *vk = &c->base.vk;
 
 	if (!comp_target_check_ready(c->target)) {
-		return;
+		return VK_SUCCESS;
 	}
 
 	// For estimating frame misses.
@@ -840,7 +807,8 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 		 */
 
 		// Do the acquire
-		renderer_acquire_swapchain_image(r);
+		VkResult ret = renderer_acquire_swapchain_image(r);
+		VK_CHK_AND_RET(ret, "comp_target_acquire");
 	}
 
 	// How long did it take?
@@ -856,6 +824,7 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 		double diff_ms_f = time_ns_to_ms_f(diff_ns);
 		LOG_FRAME_LAG("Compositor probably missed frame by %.2fms", diff_ms_f);
 	}
+	return VK_SUCCESS;
 }
 
 static void
@@ -1027,6 +996,7 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	struct comp_target *ct = r->c->target;
 	struct comp_compositor *c = r->c;
+	struct vk_bundle *vk = &c->base.vk;
 
 	// Opt-in observation only: do not change submission, waits or pacing.
 	const bool timing = debug_get_bool_option_a081_frame_timing();
@@ -1062,8 +1032,8 @@ comp_renderer_draw(struct comp_renderer *r)
 	comp_target_update_timings(ct);
 
 	if (r->acquired_buffer < 0) {
-		// Ensures that renderings are created.
-		renderer_acquire_swapchain_image(r);
+		VkResult ret = renderer_acquire_swapchain_image(r);
+		VK_CHK_WITH_RET(ret, "comp_target_acquire", XRT_ERROR_VULKAN);
 	}
 
 	comp_target_update_timings(ct);
@@ -1114,7 +1084,7 @@ comp_renderer_draw(struct comp_renderer *r)
 			uint32_t scratch_index = frame_state.scratch_state.views[0].index;
 			struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
 
-			comp_window_peek_blit(                 //
+			res = comp_window_peek_blit(                 //
 			    c->peek,                           //
 			    view->images[scratch_index].image, //
 			    view->info.width,                  //
@@ -1124,7 +1094,7 @@ comp_renderer_draw(struct comp_renderer *r)
 			uint32_t scratch_index = frame_state.scratch_state.views[1].index;
 			struct comp_scratch_single_images *view = &c->scratch.views[1].cssi;
 
-			comp_window_peek_blit(                 //
+			res = comp_window_peek_blit(                 //
 			    c->peek,                           //
 			    view->images[scratch_index].image, //
 			    view->info.width,                  //
@@ -1132,15 +1102,15 @@ comp_renderer_draw(struct comp_renderer *r)
 		} break;
 		case COMP_WINDOW_PEEK_EYE_BOTH:
 			/* TODO: display the undistorted image */
-			comp_window_peek_blit(c->peek, c->target->images[r->acquired_buffer].handle, c->target->width,
+			res = comp_window_peek_blit(c->peek, c->target->images[r->acquired_buffer].handle, c->target->width,
 			                      c->target->height);
 			break;
 		}
 	}
 #endif
 
-	renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
-	                                 c->frame.rendering.present_slop_ns);
+	VkResult present = renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
+	                                                    c->frame.rendering.present_slop_ns);
 	if (timing) phases[3] = os_monotonic_get_ns();
 
 	// Save for timestamps below.
@@ -1151,9 +1121,9 @@ comp_renderer_draw(struct comp_renderer *r)
 	// Clear the rendered frame.
 	comp_frame_clear_locked(&c->frame.rendering);
 
-	xrt_result_t xret = XRT_SUCCESS;
+	xrt_result_t xret = res == VK_SUCCESS ? XRT_SUCCESS : XRT_ERROR_VULKAN;
 	comp_mirror_fixup_ui_state(&r->mirror_to_debug_gui, c);
-	if (comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, predicted_display_time_ns)) {
+	if (xret == XRT_SUCCESS && comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, predicted_display_time_ns)) {
 
 		uint32_t scratch_index = frame_state.scratch_state.views[0].index;
 		struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
@@ -1178,14 +1148,10 @@ comp_renderer_draw(struct comp_renderer *r)
 		    rect);                     //
 	}
 
-	/*
-	 * This fixes a lot of validation issues as it makes sure that the
-	 * command buffer has completed and all resources referred by it can
-	 * now be manipulated.
-	 *
-	 * This is done after a swap so isn't time critical.
-	 */
-	renderer_wait_queue_idle(r);
+	// The one shared render command buffer, descriptor pools and timestamp queries
+	// are reusable once this submission completes. Debug blits wait for their own work.
+	res = renderer_wait_for_last_fence(r);
+	VK_CHK_WITH_RET(res, "vkWaitForFences(frame)", XRT_ERROR_VULKAN);
 	if (timing) phases[4] = os_monotonic_get_ns();
 
 	/*
@@ -1231,7 +1197,15 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 
 	if (timing) phases[5] = os_monotonic_get_ns();
-	renderer_wait_for_present(r, desired_present_time_ns);
+	if (present == VK_ERROR_OUT_OF_DATE_KHR || present == VK_SUBOPTIMAL_KHR ||
+	    (present == VK_SUCCESS && r->acquired_suboptimal)) {
+		res = renderer_resize(r);
+		VK_CHK_WITH_RET(res, "renderer_resize", XRT_ERROR_VULKAN);
+	} else {
+		VK_CHK_WITH_RET(present, "comp_target_present", XRT_ERROR_VULKAN);
+		res = renderer_wait_for_present(r, desired_present_time_ns);
+		VK_CHK_WITH_RET(res, "renderer_wait_for_present", XRT_ERROR_VULKAN);
+	}
 
 	comp_target_update_timings(ct);
 
@@ -1240,7 +1214,7 @@ comp_renderer_draw(struct comp_renderer *r)
 		fprintf(stderr,
 		        "A081_COMP_TIMING frame=%" PRIu64 " mono_start_ns=%" PRIu64
 		        " acquire_update_ns=%" PRIu64 " dispatch_ns=%" PRIu64
-		        " present_call_ns=%" PRIu64 " queue_idle_ns=%" PRIu64
+		        " present_call_ns=%" PRIu64 " frame_fence_ns=%" PRIu64
 		        " finish_query_ns=%" PRIu64 " wait_present_ns=%" PRIu64 " total_ns=%" PRIu64
 		        " gpu_duration_valid=%u gpu_duration_ns=%" PRIu64
 		        " compute=%u calibrated=%u present_wait_supported=%u\n",

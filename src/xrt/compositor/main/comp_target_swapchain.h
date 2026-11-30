@@ -66,6 +66,9 @@ struct comp_target_swapchain
 	struct
 	{
 		VkSwapchainKHR handle;
+		struct retired_swapchain *retired;
+		int32_t first_image;
+		VkFence reacquire_fence;
 	} swapchain;
 
 	struct

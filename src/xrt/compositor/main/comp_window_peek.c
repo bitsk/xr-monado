@@ -41,6 +41,7 @@ struct comp_window_peek
 
 	struct vk_cmd_pool pool;
 	VkCommandBuffer cmd;
+	VkFence blit_fence;
 
 	struct os_thread_helper oth;
 };
@@ -52,7 +53,7 @@ get_vk(struct comp_window_peek *w)
 	return &w->c->base.vk;
 }
 
-static inline void
+static VkResult
 create_images(struct comp_window_peek *w)
 {
 	struct vk_bundle *vk = get_vk(w);
@@ -69,7 +70,7 @@ create_images(struct comp_window_peek *w)
 		info.formats[info.format_count++] = w->c->settings.formats[i];
 	}
 
-	comp_target_create_images(&w->base.base, &info, vk->main_queue);
+	return comp_target_create_images(&w->base.base, &info, vk->main_queue);
 }
 
 static void *
@@ -176,6 +177,13 @@ comp_window_peek_create(struct comp_compositor *c)
 
 	VK_NAME_COMMAND_POOL(vk, w->pool.pool, "comp_window_peek command pool");
 
+	VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	ret = vk->vkCreateFence(vk->device, &fence_info, NULL, &w->blit_fence);
+	if (ret != VK_SUCCESS) {
+		COMP_ERROR(c, "vkCreateFence: %s", vk_result_string(ret));
+		goto err_pool;
+	}
+
 	ret = vk_cmd_pool_create_cmd_buffer(vk, &w->pool, &w->cmd);
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(c, "vk_cmd_pool_create_cmd_buffer: %s", vk_result_string(ret));
@@ -230,7 +238,11 @@ comp_window_peek_create(struct comp_compositor *c)
 	 * Images
 	 */
 
-	create_images(w);
+	ret = create_images(w);
+	if (ret != VK_SUCCESS) {
+		comp_target_swapchain_cleanup(&w->base);
+		goto err_window;
+	}
 
 	/*
 	 * Thread
@@ -246,6 +258,7 @@ err_window:
 	SDL_DestroyWindow(w->window);
 
 err_pool:
+	vk->vkDestroyFence(vk->device, w->blit_fence, NULL);
 	vk_cmd_pool_destroy(vk, &w->pool);
 
 err_free:
@@ -279,6 +292,7 @@ comp_window_peek_destroy(struct comp_window_peek **w_ptr)
 
 	vk_cmd_pool_destroy(vk, &w->pool);
 
+	vk->vkDestroyFence(vk->device, w->blit_fence, NULL);
 	comp_target_swapchain_cleanup(&w->base);
 
 	SDL_DestroyWindow(w->window);
@@ -288,16 +302,19 @@ comp_window_peek_destroy(struct comp_window_peek **w_ptr)
 	*w_ptr = NULL;
 }
 
-void
+VkResult
 comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, int32_t height)
 {
 	if (w->hidden || !w->running) {
-		return;
+		return VK_SUCCESS;
 	}
 
 	if (w->width != w->base.base.width || w->height != w->base.base.height) {
 		COMP_DEBUG(w->c, "Resizing swapchain");
-		create_images(w);
+		VkResult ret = create_images(w);
+		if (ret != VK_SUCCESS) {
+			return ret;
+		}
 	}
 
 	while (!comp_target_check_ready(&w->base.base))
@@ -305,8 +322,8 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 
 	uint32_t current;
 	VkResult ret = comp_target_acquire(&w->base.base, &current);
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(w->c, "comp_target_acquire: %s", vk_result_string(ret));
+	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
+		return ret;
 	}
 
 	VkImage dst = w->base.base.images[current].handle;
@@ -321,6 +338,10 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 	vk_cmd_pool_lock(&w->pool);
 
 	ret = vk->vkBeginCommandBuffer(w->cmd, &begin_info);
+	if (ret != VK_SUCCESS) {
+		vk_cmd_pool_unlock(&w->pool);
+		return ret;
+	}
 
 	VkImageSubresourceRange range = {
 	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -418,7 +439,7 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 	if (ret != VK_SUCCESS) {
 		vk_cmd_pool_unlock(&w->pool);
 		VK_ERROR(vk, "Error: Could not end command buffer.\n");
-		return;
+		return ret;
 	}
 
 	VkPipelineStageFlags submit_flags = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -437,7 +458,7 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 	};
 
 	// Done writing commands, submit to queue.
-	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &submit, VK_NULL_HANDLE);
+	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &submit, w->blit_fence);
 
 	// Done submitting commands, unlock pool.
 	vk_cmd_pool_unlock(&w->pool);
@@ -445,7 +466,7 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 	// Check results from submit.
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "Error: Could not submit to queue.\n");
-		return;
+		return ret;
 	}
 
 	VkPresentInfoKHR present = {
@@ -463,10 +484,13 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 	ret = vk->vkQueuePresentKHR(vk->main_queue->queue, &present);
 	vk_queue_unlock(vk->main_queue);
 
-	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "Error: could not present to queue.\n");
-		return;
-	}
+	// This optional blit reads the current frame's scratch or target image.
+	// Its submit follows the main render fence, so wait on the blit itself.
+	VkResult wait = vk->vkWaitForFences(vk->device, 1, &w->blit_fence, VK_TRUE, UINT64_MAX);
+	VK_CHK_AND_RET(wait, "vkWaitForFences(peek)");
+	wait = vk->vkResetFences(vk->device, 1, &w->blit_fence);
+	VK_CHK_AND_RET(wait, "vkResetFences(peek)");
+	return ret == VK_SUBOPTIMAL_KHR ? VK_SUCCESS : ret;
 }
 
 enum comp_window_peek_eye

@@ -75,7 +75,7 @@ target_check_ready(struct comp_target *ct)
 	return true; // Always ready.
 }
 
-static void
+static VkResult
 target_create_images(struct comp_target *ct,
                      const struct comp_target_create_images_info *create_info,
                      struct vk_bundle_queue *present_queue)
@@ -142,7 +142,9 @@ target_create_images(struct comp_target *ct,
 	}
 
 	// Do the allocation.
-	comp_scratch_single_images_ensure_mutable(&dit->target, vk, create_info->extent);
+	if (!comp_scratch_single_images_ensure_mutable(&dit->target, vk, create_info->extent)) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
 
 	// Share the Vulkan handles of images and image views.
 	for (uint32_t i = 0; i < COMP_SCRATCH_NUM_IMAGES; i++) {
@@ -167,6 +169,7 @@ target_create_images(struct comp_target *ct,
 		dit->base.format = VK_FORMAT_R8G8B8A8_SRGB;
 	}
 	dit->base.final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	return VK_SUCCESS;
 }
 
 static bool

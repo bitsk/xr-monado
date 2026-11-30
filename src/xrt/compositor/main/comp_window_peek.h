@@ -39,7 +39,7 @@ comp_window_peek_create(struct comp_compositor *c);
 void
 comp_window_peek_destroy(struct comp_window_peek **w_ptr);
 
-void
+VkResult
 comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, int32_t height);
 
 /*!
