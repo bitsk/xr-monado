@@ -14,6 +14,12 @@ target_link_libraries(comp_includes INTERFACE xrt-interfaces)
 # Sub directories (order matters for some of them)
 #
 
+# Layer data and swapchain-image ownership are independent of the graphics API.
+if(XRT_MODULE_COMPOSITOR_UTIL OR XRT_MODULE_COMPOSITOR_MULTI)
+	add_library(comp_layer_accum STATIC util/comp_layer_accum.c util/comp_layer_accum.h)
+	target_link_libraries(comp_layer_accum PUBLIC comp_includes PRIVATE aux_util)
+endif()
+
 # Shaders library
 if(XRT_MODULE_COMPOSITOR_SHADERS)
 	add_subdirectory(shaders)
