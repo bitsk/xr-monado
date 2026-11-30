@@ -58,6 +58,11 @@ should_skip_optional_device_ext(struct vk_bundle *vk,
                                 struct u_extension_list *optional_device_ext_list,
                                 const char *ext)
 {
+#ifdef VK_EXT_swapchain_maintenance1
+	if (strcmp(ext, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0 && !vk->has_EXT_surface_maintenance1) {
+		return true;
+	}
+#endif
 #ifdef VK_EXT_display_control
 	// only enable VK_EXT_display_control when we enabled VK_EXT_display_surface_counter instance ext
 	if (strcmp(ext, VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME) == 0) {
@@ -602,6 +607,12 @@ filter_device_features(struct vk_bundle *vk,
 	};
 #endif
 
+#ifdef VK_EXT_swapchain_maintenance1
+	VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+	};
+#endif
+
 #if defined(VK_KHR_present_id) && defined(VK_KHR_present_wait)
 	VkPhysicalDevicePresentIdFeaturesKHR present_id_info = {
 	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
@@ -661,6 +672,12 @@ filter_device_features(struct vk_bundle *vk,
 	}
 #endif
 
+#ifdef VK_EXT_swapchain_maintenance1
+	if (vk->has_EXT_swapchain_maintenance1) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&physical_device_features, (VkBaseInStructure *)&maintenance);
+	}
+#endif
+
 #if defined(VK_KHR_present_id) && defined(VK_KHR_present_wait)
 	if (vk->has_KHR_present_wait) {
 		vk_append_to_pnext_chain((VkBaseInStructure *)&physical_device_features,
@@ -713,6 +730,10 @@ filter_device_features(struct vk_bundle *vk,
 
 #ifdef VK_KHR_timeline_semaphore
 	CHECK(timeline_semaphore, timeline_semaphore_info.timelineSemaphore);
+#endif
+
+#ifdef VK_EXT_swapchain_maintenance1
+	CHECK(swapchain_maintenance1, maintenance.swapchainMaintenance1);
 #endif
 
 #if defined(VK_KHR_present_id) && defined(VK_KHR_present_wait)
@@ -864,6 +885,7 @@ vk_create_device(struct vk_bundle *vk,
 	vk->features.timeline_semaphore = device_features.timeline_semaphore;
 	vk->features.synchronization_2 = device_features.synchronization_2;
 	vk->features.present_wait = device_features.present_wait;
+	vk->features.swapchain_maintenance1 = device_features.swapchain_maintenance1;
 	vk->features.video_maintenance_1 = device_features.video_maintenance_1;
 
 
@@ -1039,6 +1061,16 @@ vk_create_device(struct vk_bundle *vk,
 #ifdef VK_KHR_8bit_storage
 	if (vk->has_KHR_8bit_storage) {
 		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&storage_8bit);
+	}
+#endif
+
+#ifdef VK_EXT_swapchain_maintenance1
+	VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+	    .swapchainMaintenance1 = device_features.swapchain_maintenance1,
+	};
+	if (vk->has_EXT_swapchain_maintenance1) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&maintenance);
 	}
 #endif
 

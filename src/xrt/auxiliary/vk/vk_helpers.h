@@ -195,6 +195,7 @@ struct vk_bundle
 
 		//! Was KHR_present_wait requested, available, and enabled?
 		bool present_wait;
+		bool swapchain_maintenance1;
 
 		//! Was KHR_video_maintenance1 requested, available, and enabled?
 		bool video_maintenance_1;
@@ -865,6 +866,7 @@ struct vk_device_features
 	bool ext_fmt_resolve;
 	bool storage_buffer_8bit_access;
 	bool present_wait;
+	bool swapchain_maintenance1;
 	bool video_maintenance_1;
 };
 

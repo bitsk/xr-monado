@@ -480,9 +480,7 @@ comp_window_peek_blit(struct comp_window_peek *w, VkImage src, int32_t width, in
 	    .pResults = NULL,
 	};
 
-	vk_queue_lock(vk->main_queue);
-	ret = vk->vkQueuePresentKHR(vk->main_queue->queue, &present);
-	vk_queue_unlock(vk->main_queue);
+	ret = comp_target_swapchain_queue_present(&w->base, vk->main_queue, current, &present);
 
 	// This optional blit reads the current frame's scratch or target image.
 	// Its submit follows the main render fence, so wait on the blit itself.

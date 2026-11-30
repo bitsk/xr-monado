@@ -300,6 +300,7 @@ INSTANCE_EXTENSIONS_TO_CHECK = [
     "VK_KHR_get_surface_capabilities2",
     "VK_KHR_portability_enumeration",
     "VK_EXT_display_surface_counter",
+    "VK_EXT_surface_maintenance1",
     "VK_EXT_swapchain_colorspace",
     "VK_EXT_debug_utils",
 ]
@@ -326,6 +327,7 @@ DEVICE_EXTENSIONS_TO_CHECK = [
     "VK_EXT_display_control",
     "VK_EXT_external_memory_dma_buf",
     "VK_EXT_external_memory_host",
+    "VK_EXT_swapchain_maintenance1",
     "VK_EXT_global_priority",
     "VK_EXT_image_drm_format_modifier",
     "VK_EXT_metal_objects",

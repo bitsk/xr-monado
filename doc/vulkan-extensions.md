@@ -46,6 +46,12 @@ minimize frustration.
 
 [`VK_EXT_debug_utils`][] is also used.
 
+The WSI compositor enables `VK_KHR_get_surface_capabilities2`,
+`VK_EXT_surface_maintenance1`, and `VK_EXT_swapchain_maintenance1` with
+`swapchainMaintenance1`. It waits for the presentation fence of each queued
+image before releasing its semaphore or destroying the swapchain. Creating a
+WSI target returns `VK_ERROR_FEATURE_NOT_PRESENT` if this feature is unavailable.
+
 ## Notes
 
 Kept out of the preceding table to limit its width.

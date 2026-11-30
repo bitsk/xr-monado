@@ -64,6 +64,8 @@ struct comp_target_image
 	VkImage handle;
 	VkImageView view;
 	VkSemaphore present_wait;
+	VkFence present_fence;
+	bool present_pending;
 };
 
 /*!

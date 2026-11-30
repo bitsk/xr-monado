@@ -66,9 +66,8 @@ struct comp_target_swapchain
 	struct
 	{
 		VkSwapchainKHR handle;
-		struct retired_swapchain *retired;
-		int32_t first_image;
-		VkFence reacquire_fence;
+		VkFence acquire_fence;
+		bool acquire_pending;
 	} swapchain;
 
 	struct
@@ -173,6 +172,12 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
 void
 comp_target_swapchain_cleanup(struct comp_target_swapchain *cts);
 
+
+VkResult
+comp_target_swapchain_queue_present(struct comp_target_swapchain *cts,
+                                    struct vk_bundle_queue *queue,
+                                    uint32_t index,
+                                    VkPresentInfoKHR *present);
 
 #ifdef __cplusplus
 }

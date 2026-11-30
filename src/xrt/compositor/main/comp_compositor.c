@@ -520,6 +520,10 @@ static const char *instance_extensions_common[] = {
 };
 
 static const char *optional_instance_extensions[] = {
+#ifdef VK_EXT_surface_maintenance1
+    VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+    VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+#endif
 #ifdef VK_EXT_swapchain_colorspace
     VK_EXT_SWAPCHAIN_COLORSPACE_EXTENSION_NAME,
 #endif
@@ -572,6 +576,9 @@ static const char *required_device_extensions[] = {
 };
 
 static const char *optional_device_extensions[] = {
+#ifdef VK_EXT_swapchain_maintenance1
+    VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+#endif
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
     VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
     VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,

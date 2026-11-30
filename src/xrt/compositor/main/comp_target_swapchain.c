@@ -54,37 +54,42 @@ get_vk(struct comp_target_swapchain *cts)
 	return &cts->base.c->base.vk;
 }
 
-struct retired_swapchain
+static VkResult
+wait_target_images(struct comp_target_swapchain *cts)
 {
-	VkSwapchainKHR handle;
-	struct comp_target_image *images;
-	uint32_t count;
-	VkSemaphore acquire;
-	struct retired_swapchain *next;
-};
-
-static void
-destroy_swapchain(struct vk_bundle *vk, VkSwapchainKHR handle, struct comp_target_image *images, uint32_t count,
-                  VkSemaphore acquire)
-{
-	for (uint32_t i = 0; i < count; i++) {
-		vk->vkDestroyImageView(vk->device, images[i].view, NULL);
-		vk->vkDestroySemaphore(vk->device, images[i].present_wait, NULL);
+	struct vk_bundle *vk = get_vk(cts);
+	if (cts->swapchain.acquire_pending) {
+		VkResult ret = vk->vkWaitForFences(vk->device, 1, &cts->swapchain.acquire_fence, VK_TRUE, UINT64_MAX);
+		VK_CHK_AND_RET(ret, "vkWaitForFences(final acquire)");
 	}
-	free(images);
-	vk->vkDestroySemaphore(vk->device, acquire, NULL);
-	vk->vkDestroySwapchainKHR(vk->device, handle, NULL);
+	for (uint32_t i = 0; i < cts->base.image_count; i++) {
+		struct comp_target_image *image = &cts->base.images[i];
+		if (image->present_pending) {
+			VkResult ret = vk->vkWaitForFences(vk->device, 1, &image->present_fence, VK_TRUE, UINT64_MAX);
+			VK_CHK_AND_RET(ret, "vkWaitForFences(final presentation)");
+		}
+	}
+	return VK_SUCCESS;
 }
 
 static void
-destroy_retired(struct comp_target_swapchain *cts)
+destroy_target_images(struct comp_target_swapchain *cts)
 {
-	while (cts->swapchain.retired != NULL) {
-		struct retired_swapchain *old = cts->swapchain.retired;
-		cts->swapchain.retired = old->next;
-		destroy_swapchain(get_vk(cts), old->handle, old->images, old->count, old->acquire);
-		free(old);
+	struct vk_bundle *vk = get_vk(cts);
+	for (uint32_t i = 0; i < cts->base.image_count; i++) {
+		struct comp_target_image *image = &cts->base.images[i];
+		vk->vkDestroyImageView(vk->device, image->view, NULL);
+		vk->vkDestroyFence(vk->device, image->present_fence, NULL);
+		vk->vkDestroySemaphore(vk->device, image->present_wait, NULL);
 	}
+	free(cts->base.images);
+	cts->base.images = NULL;
+	cts->base.image_count = 0;
+	vk->vkDestroyFence(vk->device, cts->swapchain.acquire_fence, NULL);
+	cts->swapchain.acquire_fence = VK_NULL_HANDLE;
+	cts->swapchain.acquire_pending = false;
+	vk->vkDestroySemaphore(vk->device, cts->base.semaphores.present_complete, NULL);
+	cts->base.semaphores = (struct comp_target_semaphores){0};
 }
 
 static VkResult
@@ -108,6 +113,7 @@ create_image_views(struct comp_target_swapchain *cts)
 		free(images);
 		return ret;
 	}
+	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.present_complete, "WSI acquire");
 	VkImageSubresourceRange subresource_range = {
 	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
 	    .baseMipLevel = 0,
@@ -134,6 +140,12 @@ create_image_views(struct comp_target_swapchain *cts)
 		if (ret != VK_SUCCESS) {
 			break;
 		}
+		VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		ret = vk->vkCreateFence(vk->device, &fence, NULL, &cts->base.images[i].present_fence);
+		if (ret != VK_SUCCESS) {
+			break;
+		}
+		VK_NAME_SEMAPHORE(vk, cts->base.images[i].present_wait, "WSI image present wait");
 		VK_NAME_IMAGE_VIEW(vk, cts->base.images[i].view, "comp_target_swapchain image view");
 	}
 	free(images);
@@ -605,26 +617,11 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	// if we have the present wait extension, mark it as supported now
 	ct->wait_for_present_supported = vk->has_KHR_present_wait && debug_get_bool_option_use_present_wait();
 
-	VkSwapchainKHR old_swapchain_handle = cts->swapchain.handle;
-	if (old_swapchain_handle != VK_NULL_HANDLE) {
-		struct retired_swapchain *old = U_TYPED_CALLOC(struct retired_swapchain);
-		if (!old) {
-			return VK_ERROR_OUT_OF_HOST_MEMORY;
-		}
-		*old = (struct retired_swapchain){
-		    .handle = old_swapchain_handle,
-		    .images = cts->base.images,
-		    .count = cts->base.image_count,
-		    .acquire = cts->base.semaphores.present_complete,
-		    .next = cts->swapchain.retired,
-		};
-		cts->swapchain.retired = old;
+	if (!vk->features.swapchain_maintenance1) {
+		COMP_ERROR(ct->c, "Presentation fences require VK_EXT_swapchain_maintenance1 and swapchainMaintenance1");
+		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
-	cts->swapchain.first_image = -1;
-	cts->base.images = NULL;
-	cts->base.image_count = 0;
-	cts->base.semaphores = (struct comp_target_semaphores){0};
-	cts->swapchain.handle = VK_NULL_HANDLE;
+	VkSwapchainKHR old_swapchain_handle = cts->swapchain.handle;
 	cts->present_mode = create_info->present_mode;
 	cts->preferred.color_space = create_info->color_space;
 
@@ -748,10 +745,13 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	// Print what we are creating.
 	vk_print_swapchain_create_info(vk, &swapchain_info, print_log_level);
 
-	// Everything decided and logged, do the creation.
+	// Wait for both renderer and presentation-engine use before retiring this generation.
+	ret = wait_target_images(cts);
+	VK_CHK_AND_RET(ret, "wait_target_images");
+	destroy_target_images(cts);
+	cts->swapchain.handle = VK_NULL_HANDLE;
 	ret = vk->vkCreateSwapchainKHR(vk->device, &swapchain_info, NULL, &cts->swapchain.handle);
-
-
+	vk->vkDestroySwapchainKHR(vk->device, old_swapchain_handle, NULL);
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(ct->c, "vkCreateSwapchainKHR: %s", vk_result_string(ret));
 		return ret;
@@ -818,32 +818,61 @@ comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t *out_i
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
-	// Reacquiring an image in the new swapchain, after it was presented once, proves
-	// the old presentations finished. Only recreation needs this host-side acquire fence.
-	VkFence reclaim = VK_NULL_HANDLE;
-	if (cts->swapchain.retired) {
-		if (!cts->swapchain.reacquire_fence) {
-			VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-			VkResult ret = vk->vkCreateFence(vk->device, &info, NULL, &cts->swapchain.reacquire_fence);
-			VK_CHK_AND_RET(ret, "vkCreateFence(retired swapchain)");
-		}
-		reclaim = cts->swapchain.reacquire_fence;
+	// The acquire fence tracks WSI's use of the synchronization objects, including a prefetched final image.
+	if (!cts->swapchain.acquire_fence) {
+		VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		VkResult ret = vk->vkCreateFence(vk->device, &info, NULL, &cts->swapchain.acquire_fence);
+		VK_CHK_AND_RET(ret, "vkCreateFence(acquire)");
+	} else if (cts->swapchain.acquire_pending) {
+		VkResult ret = vk->vkWaitForFences(vk->device, 1, &cts->swapchain.acquire_fence, VK_TRUE, UINT64_MAX);
+		VK_CHK_AND_RET(ret, "vkWaitForFences(acquire)");
+		ret = vk->vkResetFences(vk->device, 1, &cts->swapchain.acquire_fence);
+		VK_CHK_AND_RET(ret, "vkResetFences(acquire)");
+		cts->swapchain.acquire_pending = false;
 	}
+	VkFence acquire = cts->swapchain.acquire_fence;
 	VkResult ret = vk->vkAcquireNextImageKHR(vk->device, cts->swapchain.handle, UINT64_MAX,
-	                                          ct->semaphores.present_complete, reclaim, out_index);
+	                                         ct->semaphores.present_complete, acquire, out_index);
 	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
-		if (reclaim != VK_NULL_HANDLE) {
-			VkResult wait = vk->vkWaitForFences(vk->device, 1, &reclaim, VK_TRUE, UINT64_MAX);
-			VK_CHK_AND_RET(wait, "vkWaitForFences(retired swapchain)");
-			wait = vk->vkResetFences(vk->device, 1, &reclaim);
-			VK_CHK_AND_RET(wait, "vkResetFences(retired swapchain)");
-			if (cts->swapchain.first_image == -1) {
-				cts->swapchain.first_image = (int32_t)*out_index;
-			} else if ((uint32_t)cts->swapchain.first_image == *out_index) {
-				destroy_retired(cts);
-			}
-		}
+		cts->swapchain.acquire_pending = true;
 		ct->semaphores.render_complete = ct->images[*out_index].present_wait;
+	}
+	return ret;
+}
+
+VkResult
+comp_target_swapchain_queue_present(struct comp_target_swapchain *cts,
+                                    struct vk_bundle_queue *queue,
+                                    uint32_t index,
+                                    VkPresentInfoKHR *present)
+{
+	struct vk_bundle *vk = get_vk(cts);
+	struct comp_target_image *image = &cts->base.images[index];
+#ifdef VK_EXT_swapchain_maintenance1
+	VkSwapchainPresentFenceInfoEXT fence = {
+	    .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+	    .swapchainCount = 1,
+	    .pFences = &image->present_fence,
+	};
+	if (image->present_pending) {
+		VkResult ret = vk->vkWaitForFences(vk->device, 1, &image->present_fence, VK_TRUE, UINT64_MAX);
+		VK_CHK_AND_RET(ret, "vkWaitForFences(previous presentation)");
+		ret = vk->vkResetFences(vk->device, 1, &image->present_fence);
+		VK_CHK_AND_RET(ret, "vkResetFences(presentation)");
+		image->present_pending = false;
+	}
+	vk_append_to_pnext_chain((VkBaseInStructure *)present, (VkBaseInStructure *)&fence);
+#endif
+	vk_queue_lock(queue);
+	VkResult ret = vk->vkQueuePresentKHR(queue->queue, present);
+	vk_queue_unlock(queue);
+	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR || ret == VK_ERROR_OUT_OF_DATE_KHR ||
+	    ret == VK_ERROR_SURFACE_LOST_KHR
+#ifdef VK_EXT_full_screen_exclusive
+	    || ret == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+#endif
+	) {
+		image->present_pending = true;
 	}
 	return ret;
 }
@@ -905,10 +934,7 @@ comp_target_swapchain_present(struct comp_target *ct,
 #endif
 
 
-	// Need to take the queue lock for present.
-	vk_queue_lock(present_queue);
-	VkResult ret = vk->vkQueuePresentKHR(present_queue->queue, &present_info);
-	vk_queue_unlock(present_queue);
+	VkResult ret = comp_target_swapchain_queue_present(cts, present_queue, index, &present_info);
 
 
 #ifdef VK_EXT_display_control
@@ -1083,10 +1109,14 @@ comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 		cts->vblank.thread_running = false;
 	}
 
-	vk->vkDestroyFence(vk->device, cts->swapchain.reacquire_fence, NULL);
-	destroy_retired(cts);
-	destroy_swapchain(vk, cts->swapchain.handle, cts->base.images, cts->base.image_count,
-	                  cts->base.semaphores.present_complete);
+	VkResult ret = wait_target_images(cts);
+	if (ret != VK_SUCCESS && ret != VK_ERROR_DEVICE_LOST) {
+		// No caller can recover this target after the void destructor returns.
+		COMP_ERROR(cts->base.c, "Cannot release pending WSI resources: %s", vk_result_string(ret));
+		abort();
+	}
+	destroy_target_images(cts);
+	vk->vkDestroySwapchainKHR(vk->device, cts->swapchain.handle, NULL);
 
 	if (cts->surface.handle != VK_NULL_HANDLE) {
 		vk->vkDestroySurfaceKHR( //
