@@ -138,6 +138,9 @@ get_primary_display_mode(struct comp_target_swapchain *cts,
 	           new_frame_interval, (float)props.parameters.refreshRate / 1000.);
 
 	ct->c->frame_interval_ns = new_frame_interval;
+	if (ct->c->xdev->set_display_interval != NULL) {
+		ct->c->xdev->set_display_interval(ct->c->xdev, new_frame_interval);
+	}
 
 	free(mode_properties);
 

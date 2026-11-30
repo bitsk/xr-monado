@@ -42,3 +42,24 @@ TEST_CASE("Native head prediction rotates the factory eye arm at the requested t
 	CHECK_FALSE(lost.relation_flags & XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT);
 	CHECK_FALSE(lost.relation_flags & XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT);
 }
+
+TEST_CASE("Freshness expires after two intervals of the selected display")
+{
+	constexpr int64_t sample = 1000000000;
+	xrt_space_relation body = XRT_SPACE_RELATION_ZERO;
+	body.relation_flags = XRT_SPACE_RELATION_BITMASK_ALL;
+	const int64_t mix = sample / qiyu_a081_profile.nominal_refresh_hz;
+	const int64_t vr = sample / qiyu_vr700_profile.nominal_refresh_hz;
+	CHECK(mix == sample / 72);
+	CHECK(vr == sample / 90);
+	// The KHR_display mode is in millihertz and can differ from the model nominal.
+	for (const int64_t period : {mix, vr, int64_t{11112963}}) {
+		xrt_space_relation head;
+		a081_head_at(&qiyu_vr700_profile, &body, sample, sample + 2 * period, sample + 2 * period, period, &head);
+		CHECK(head.relation_flags == body.relation_flags);
+		a081_head_at(&qiyu_vr700_profile, &body, sample, sample + 2 * period + 1, sample + 3 * period, period, &head);
+		CHECK(head.relation_flags == XRT_SPACE_RELATION_BITMASK_NONE);
+		a081_head_at(&qiyu_vr700_profile, &body, sample, sample - 1, sample + period, period, &head);
+		CHECK(head.relation_flags == XRT_SPACE_RELATION_BITMASK_NONE);
+	}
+}

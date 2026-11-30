@@ -27,6 +27,7 @@ struct a081 {
 	pthread_t thread;
 	atomic_bool running;
 	bool started;
+	int64_t frame_interval_ns; // Protected by the tracking mutex.
 	int64_t sample_time_ns;
 	struct xrt_space_relation stock_relation;
 	uint64_t positive_poses;
@@ -163,17 +164,26 @@ void a081_qvr_pose_timing(struct xrt_device *xdev, char *buffer, unsigned size)
     pthread_mutex_unlock(&d->mutex);
 }
 
+static void set_display_interval(struct xrt_device *xdev, int64_t frame_ns)
+{
+	struct a081 *d = (struct a081 *)xdev;
+	pthread_mutex_lock(&d->mutex);
+	d->frame_interval_ns = frame_ns;
+	pthread_mutex_unlock(&d->mutex);
+}
+
 static xrt_result_t get_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at, struct xrt_space_relation *out)
 {
 	struct a081 *d = (struct a081 *)xdev;
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
 	pthread_mutex_lock(&d->mutex);
 	const int64_t sample_ns = atomic_load(&d->running) ? d->sample_time_ns : 0;
+	const int64_t frame_ns = d->frame_interval_ns;
 	const struct xrt_space_relation body = d->stock_relation;
 	pthread_mutex_unlock(&d->mutex);
 
 	a081_head_at(d->profile, &body, sample_ns, os_monotonic_get_ns(), at,
-	             xdev->hmd->screens[0].nominal_frame_interval_ns, out);
+	             frame_ns, out);
 	return XRT_SUCCESS;
 }
 
@@ -237,7 +247,9 @@ struct xrt_device *a081_create(void)
 	xdev->hmd->blend_modes[0] = XRT_BLEND_MODE_OPAQUE;
 	xdev->hmd->blend_mode_count = 1;
 	xdev->hmd->screens[0].w_pixels = 1920; xdev->hmd->screens[0].h_pixels = 3664;
-	xdev->hmd->screens[0].nominal_frame_interval_ns = 1000000000 / 72;
+	xdev->hmd->screens[0].nominal_frame_interval_ns = INT64_C(1000000000) / profile->nominal_refresh_hz;
+	d->frame_interval_ns = xdev->hmd->screens[0].nominal_frame_interval_ns;
+	xdev->set_display_interval = set_display_interval;
 	for (unsigned i = 0; i < 2; i++) {
 		xdev->hmd->views[i].display.w_pixels = 1832; xdev->hmd->views[i].display.h_pixels = 1920;
 		xdev->hmd->views[i].viewport.x_pixels = 0; xdev->hmd->views[i].viewport.y_pixels = 1832 * i;

@@ -753,6 +753,9 @@ struct xrt_device
 	void (*destroy)(struct xrt_device *xdev);
 
 	// Add new functions above destroy.
+	//! Notify a device whose prediction uses the refresh interval selected by the display owner.
+	void (*set_display_interval)(struct xrt_device *xdev, int64_t interval_ns);
+
 };
 
 /*!

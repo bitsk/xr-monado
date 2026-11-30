@@ -18,7 +18,7 @@ a081_head_at(const struct qiyu_hmd_profile *profile,
              struct xrt_space_relation *head)
 {
 	const int64_t horizon = 2 * frame_ns;
-	if (sample_ns <= 0 || now_ns - sample_ns > horizon) {
+	if (sample_ns <= 0 || sample_ns > now_ns || now_ns - sample_ns > horizon) {
 		const struct xrt_space_relation invalid = XRT_SPACE_RELATION_ZERO;
 		*head = invalid;
 		return;
