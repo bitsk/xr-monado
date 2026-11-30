@@ -120,6 +120,9 @@ struct phase_timing
 	int64_t last_completion_ns;
 	int64_t cpu_budget_ns;
 	int64_t last_target_ns;
+	int64_t last_vblank_ns;
+	int64_t last_observed_id;
+	int64_t fifo_delay_ns;
 
 	//! This won't run out, trust me.
 	int64_t frame_id_generator;
@@ -186,6 +189,9 @@ pc_begin_session(struct u_pacing_compositor *upc)
 {
 	struct phase_timing *ft = phase_timing(upc);
 	ft->last_target_ns = 0;
+	ft->last_vblank_ns = 0;
+	ft->fifo_delay_ns = 0;
+	ft->last_observed_id = ft->frame_id_generator;
 	ft->cpu_budget_ns = 0;
 	os_mutex_lock(&ft->completion_lock);
 	ft->first_session_frame_id = ft->frame_id_generator + 1;
@@ -323,7 +329,7 @@ pc_predict(struct u_pacing_compositor *upc,
 	int64_t phase = ft->last_present_time_ns;
 	int64_t steps = MAX(INT64_C(0), (earliest - phase + period - 1) / period);
 	int64_t desired_present_time_ns = phase + steps * period;
-	int64_t predicted_display_time_ns = calc_display_time(ft, desired_present_time_ns);
+	int64_t predicted_display_time_ns = calc_display_time(ft, desired_present_time_ns + ft->fifo_delay_ns);
 
 	int64_t wake_up_time_ns = desired_present_time_ns - lead;
 	int64_t present_slop_ns = U_TIME_HALF_MS_IN_NS;
@@ -453,8 +459,29 @@ pc_update_vblank_from_display_control(struct u_pacing_compositor *upc, int64_t l
 {
 	struct phase_timing *ft = phase_timing(upc);
 
-	// Use the last vblank time to sync to the output.
+	// This time is the host observation of FIRST_PIXEL_OUT, not an optical measurement.
+	ft->last_vblank_ns = last_vblank_ns;
 	ft->last_present_time_ns = MAX(ft->last_present_time_ns, last_vblank_ns);
+}
+
+static void
+pc_present_bounds(struct u_pacing_compositor *upc, int64_t frame_id, int64_t lower_ns, int64_t upper_ns)
+{
+	struct phase_timing *ft = phase_timing(upc);
+	const int64_t period = ft->frame_period_ns;
+	const int64_t edge = ft->last_vblank_ns;
+	// A timeout followed by success must bracket a single observed scan event.
+	// A wide interval, missing event or out-of-order image cannot identify this frame's scan.
+	if (frame_id <= ft->last_observed_id || upper_ns - lower_ns >= period || edge < lower_ns || edge > upper_ns) {
+		return;
+	}
+	struct frame *f = get_frame_or_null(ft, frame_id);
+	if (f == NULL) {
+		return;
+	}
+	ft->last_observed_id = frame_id;
+	int64_t cycles = (edge - f->predicted_present_time_ns + period / 2) / period;
+	ft->fifo_delay_ns = MAX(INT64_C(0), cycles) * period;
 }
 
 static void
@@ -501,6 +528,7 @@ u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pa
 	ft->base.begin_session = pc_begin_session;
 	ft->base.predict = pc_predict;
 	ft->base.gpu_complete = pc_gpu_complete;
+	ft->base.present_bounds = pc_present_bounds;
 	ft->base.mark_point = pc_mark_point;
 	ft->base.info = pc_info;
 	ft->base.info_gpu = pc_info_gpu;

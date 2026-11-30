@@ -165,6 +165,9 @@ struct u_pacing_compositor
 	                 int64_t gpu_end_ns,
 	                 int64_t when_ns);
 
+	//! Optional FIFO completion interval in host monotonic time for this present ID.
+	void (*present_bounds)(struct u_pacing_compositor *upc, int64_t frame_id, int64_t lower_ns, int64_t upper_ns);
+
 	//! Begin a new active display sequence after the native compositor was stopped.
 	void (*begin_session)(struct u_pacing_compositor *upc);
 

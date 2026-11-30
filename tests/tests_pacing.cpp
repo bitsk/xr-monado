@@ -472,3 +472,46 @@ TEST_CASE("Display phase pacer follows completed GPU work and reports missed ref
 	CHECK(lead_after_acquiring(2 * period) == busy_lead);
 	u_pc_destroy(&upc);
 }
+
+TEST_CASE("FIFO scan feedback corrects display prediction independently of render scheduling")
+{
+	const int64_t period = 11112963;
+	const int64_t start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto first = predict(start);
+	auto second = predict(first.wake_up_time_ns);
+	const int64_t offset = first.predicted_display_time_ns - first.desired_present_time_ns;
+	const int64_t edge = first.desired_present_time_ns + 2 * period;
+	u_pc_update_vblank_from_display_control(upc, edge);
+	upc->present_bounds(upc, first.frame_id, edge - 1, edge + period);
+	auto before = predict(edge);
+	CHECK(before.predicted_display_time_ns - before.desired_present_time_ns == offset);
+
+	upc->present_bounds(upc, first.frame_id, edge - 1000, edge + 500);
+	auto after = predict(before.wake_up_time_ns);
+	CHECK(after.predicted_display_time_ns - after.desired_present_time_ns == offset + 2 * period);
+	CHECK(after.desired_present_time_ns - before.desired_present_time_ns == period);
+	CHECK(after.wake_up_time_ns - before.wake_up_time_ns == period);
+	upc->present_bounds(upc, second.frame_id, edge + 1, edge + 1000);
+	auto missing = predict(after.wake_up_time_ns);
+	CHECK(missing.predicted_display_time_ns - missing.desired_present_time_ns == offset + 2 * period);
+
+	upc->present_bounds(upc, second.frame_id, edge - 1000, edge + 500);
+	upc->present_bounds(upc, first.frame_id, edge - 1000, edge + 500);
+	auto refined = predict(missing.wake_up_time_ns);
+	CHECK(refined.predicted_display_time_ns - refined.desired_present_time_ns == offset + period);
+	upc->begin_session(upc);
+	u_pc_update_vblank_from_display_control(upc, edge);
+	upc->present_bounds(upc, second.frame_id, edge - 1000, edge + 500);
+	auto resumed = predict(edge);
+	CHECK(resumed.predicted_display_time_ns - resumed.desired_present_time_ns == offset);
+	u_pc_destroy(&upc);
+}

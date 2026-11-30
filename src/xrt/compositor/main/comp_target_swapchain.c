@@ -818,6 +818,14 @@ comp_target_swapchain_queue_present(struct comp_target_swapchain *cts,
 	return ret;
 }
 
+#ifdef VK_KHR_present_wait
+static bool
+uses_fifo_phase_feedback(struct comp_target_swapchain *cts)
+{
+	return cts->vblank.thread_running && cts->present_mode == VK_PRESENT_MODE_FIFO_KHR && cts->upc->present_bounds;
+}
+#endif
+
 static VkResult
 comp_target_swapchain_present(struct comp_target *ct,
                               struct vk_bundle_queue *present_queue,
@@ -876,14 +884,15 @@ comp_target_swapchain_present(struct comp_target *ct,
 
 
 #ifdef VK_KHR_present_wait
-	bool observe_present = vk->features.present_wait && debug_get_bool_option_a081_frame_timing();
+	bool observe_present = vk->features.present_wait &&
+	                       (debug_get_bool_option_a081_frame_timing() || uses_fifo_phase_feedback(cts));
 	int64_t before_present_ns = observe_present ? os_monotonic_get_ns() : 0;
 #endif
 	VkResult ret = comp_target_swapchain_queue_present(cts, present_queue, index, &present_info);
 #ifdef VK_KHR_present_wait
 	if ((ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) && observe_present) {
 		struct comp_target_image *image = &ct->images[index];
-		if (image->observed_present_id) {
+		if (image->observed_present_id && debug_get_bool_option_a081_frame_timing()) {
 			fprintf(stderr, "COMP_PRESENT_UNOBSERVED id=%" PRIu64 " reason=image_reused\n",
 			        image->observed_present_id);
 		}
@@ -1015,8 +1024,13 @@ comp_target_swapchain_update_timings(struct comp_target *ct)
 	if (timing_result != VK_SUCCESS) {
 		return timing_result;
 	}
-	if (debug_get_bool_option_a081_frame_timing() && cts->swapchain.handle != VK_NULL_HANDLE) {
+	timing_result = do_update_timings_vblank_thread(cts);
+	if (timing_result != VK_SUCCESS || cts->swapchain.handle == VK_NULL_HANDLE) {
+		return timing_result;
+	}
+	bool trace = debug_get_bool_option_a081_frame_timing();
 #if defined(VK_EXT_display_control) && defined(VK_EXT_display_surface_counter)
+	if (trace) {
 		if (cts->surface.surface_counter_flags & VK_SURFACE_COUNTER_VBLANK_BIT_EXT) {
 			uint64_t counter;
 			struct vk_bundle *vk = get_vk(cts);
@@ -1026,8 +1040,11 @@ comp_target_swapchain_update_timings(struct comp_target *ct)
 			fprintf(stderr, "COMP_DISPLAY_COUNTER count=%" PRIu64 " observed_ns=%" PRIu64 "\n",
 			        counter, (uint64_t)os_monotonic_get_ns());
 		}
+	}
 #endif
 #ifdef VK_KHR_present_wait
+	bool feedback = uses_fifo_phase_feedback(cts);
+	if (trace || feedback) {
 		for (uint32_t i = 0; i < ct->image_count; ++i) {
 			struct comp_target_image *image = &ct->images[i];
 			if (!image->observed_present_id) {
@@ -1046,13 +1063,21 @@ comp_target_swapchain_update_timings(struct comp_target *ct)
 				           vk_result_string(result));
 				return result;
 			}
-			fprintf(stderr, "COMP_PRESENT_OBSERVED id=%" PRIu64 " lower_ns=%" PRId64 " upper_ns=%" PRIu64 "\n",
-			        image->observed_present_id, image->present_lower_bound_ns, (uint64_t)os_monotonic_get_ns());
+			int64_t upper_ns = os_monotonic_get_ns();
+			if (feedback) {
+				cts->upc->present_bounds(cts->upc, image->observed_present_id, image->present_lower_bound_ns,
+				                         upper_ns);
+			}
+			if (trace) {
+				fprintf(stderr, "COMP_PRESENT_OBSERVED id=%" PRIu64 " lower_ns=%" PRId64
+				                " upper_ns=%" PRId64 "\n", image->observed_present_id, image->present_lower_bound_ns,
+				        upper_ns);
+			}
 			image->observed_present_id = 0;
 		}
-#endif
 	}
-	return do_update_timings_vblank_thread(cts);
+#endif
+	return VK_SUCCESS;
 }
 
 static void
