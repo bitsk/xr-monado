@@ -81,6 +81,8 @@ extern "C" {
  * composition (which is this number divided by number of composition).
  */
 #define RENDER_MAX_LAYER_RUNS_SIZE (XRT_MAX_VIEWS)
+#define RENDER_MAX_COMPUTE_PASSES (XRT_MAX_VIEWS + 1)
+#define RENDER_QUERY_COUNT (2 + 2 * RENDER_MAX_COMPUTE_PASSES)
 #define RENDER_MAX_LAYER_RUNS_COUNT(RENDER_RESOURCES) (RENDER_RESOURCES->view_count)
 
 //! Distortion image dimension in pixels
@@ -1160,6 +1162,14 @@ struct render_compute
 	//! Shared resources.
 	struct render_resources *r;
 
+	bool profile_passes;
+	uint32_t pass_count;
+	struct
+	{
+		const char *name;
+		uint32_t groups_x, groups_y, groups_z;
+	} passes[RENDER_MAX_COMPUTE_PASSES];
+
 	//! Layer descriptor set.
 	VkDescriptorSet layer_descriptor_sets[RENDER_MAX_LAYER_RUNS_SIZE];
 
@@ -1170,6 +1180,9 @@ struct render_compute
 	 */
 	VkDescriptorSet shared_descriptor_set;
 };
+
+VkResult
+render_compute_log_passes(const struct render_compute *render, int64_t frame_id);
 
 /*!
  * Push data that is sent to the blit shader.

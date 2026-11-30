@@ -1061,16 +1061,17 @@ render_resources_init(struct render_resources *r,
 	    .pNext = NULL,
 	    .flags = 0, // Reserved.
 	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
-	    .queryCount = 2,         // Start & end
+	    .queryCount = RENDER_QUERY_COUNT, // Frame and optional compute pass intervals
 	    .pipelineStatistics = 0, // Not used.
 	};
 
-	vk->vkCreateQueryPool( //
+	ret = vk->vkCreateQueryPool( //
 	    vk->device,        // device
 	    &poolInfo,         // pCreateInfo
 	    NULL,              // pAllocator
 	    &r->query_pool);   // pQueryPool
 
+	VK_CHK_WITH_RET(ret, "vkCreateQueryPool", false);
 	VK_NAME_QUERY_POOL(vk, r->query_pool, "render_resources query pool");
 
 	/*

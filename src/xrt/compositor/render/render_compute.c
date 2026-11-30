@@ -7,6 +7,9 @@
  * @ingroup comp_render
  */
 
+#include <inttypes.h>
+#include <stdio.h>
+
 #include "math/m_api.h"
 #include "math/m_matrix_4x4_f64.h"
 
@@ -278,6 +281,52 @@ update_compute_descriptor_set_target(struct vk_bundle *vk,
 	    NULL);                             // pDescriptorCopies
 }
 
+// Timestamp the same compute stage on both sides of each real dispatch. Adjacent
+// layout transitions are included in the whole-frame query, outside this interval.
+static void
+dispatch(struct render_compute *render, const char *name, uint32_t x, uint32_t y, uint32_t z)
+{
+	struct render_resources *r = render->r;
+	uint32_t query = 2 + 2 * render->pass_count;
+	if (render->profile_passes) {
+		assert(render->pass_count < RENDER_MAX_COMPUTE_PASSES);
+		r->vk->vkCmdWriteTimestamp(r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, r->query_pool, query);
+	}
+	r->vk->vkCmdDispatch(r->cmd, x, y, z);
+	if (render->profile_passes) {
+		r->vk->vkCmdWriteTimestamp(r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, r->query_pool, query + 1);
+		render->passes[render->pass_count].name = name;
+		render->passes[render->pass_count].groups_x = x;
+		render->passes[render->pass_count].groups_y = y;
+		render->passes[render->pass_count].groups_z = z;
+		render->pass_count++;
+	}
+}
+
+VkResult
+render_compute_log_passes(const struct render_compute *render, int64_t frame_id)
+{
+	if (!render->pass_count) {
+		return VK_SUCCESS;
+	}
+	struct render_resources *r = render->r;
+	struct vk_bundle *vk = r->vk;
+	uint64_t ticks[2 * RENDER_MAX_COMPUTE_PASSES];
+	uint32_t n = render->pass_count * 2;
+	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->query_pool, 2, n, n * sizeof(*ticks),
+	                                            ticks, sizeof(*ticks), VK_QUERY_RESULT_64_BIT);
+	VK_CHK_AND_RET(ret, "vkGetQueryPoolResults(compute passes)");
+	const uint64_t mask = UINT64_MAX >> (64 - r->vk->features.timestamp_valid_bits);
+	for (uint32_t i = 0; i < render->pass_count; i++) {
+		uint64_t delta = (ticks[2 * i + 1] - ticks[2 * i]) & mask;
+		uint64_t ns = (uint64_t)((double)delta * r->vk->features.timestamp_period);
+		fprintf(stderr, "A081_COMP_GPU_PASS frame=%" PRIi64 " pass=%s groups_x=%u groups_y=%u groups_z=%u gpu_ns=%" PRIu64 "\n",
+		        frame_id, render->passes[i].name, render->passes[i].groups_x, render->passes[i].groups_y,
+		        render->passes[i].groups_z, ns);
+	}
+	return VK_SUCCESS;
+}
+
 static void
 dispatch_project_pipeline(struct render_compute *render,
                           VkSampler src_samplers[XRT_MAX_VIEWS],
@@ -370,11 +419,7 @@ dispatch_project_pipeline(struct render_compute *render,
 	calc_dispatch_dims_views(views, render->r->view_count, &w, &h);
 	assert(w != 0 && h != 0);
 
-	vk->vkCmdDispatch(  //
-	    r->cmd,         //
-	    w,              // groupCountX
-	    h,              // groupCountY
-	    r->view_count); // groupCountZ
+	dispatch(render, pipeline == r->compute.distortion.pipeline ? "distortion" : "distortion_timewarp", w, h, r->view_count);
 
 	VkImageMemoryBarrier memoryBarrier = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -464,7 +509,7 @@ render_compute_begin(struct render_compute *render)
 	    render->r->cmd,        //
 	    render->r->query_pool, //
 	    0,                     // firstQuery
-	    2);                    // queryCount
+	    render->profile_passes ? RENDER_QUERY_COUNT : 2); // queryCount
 
 	vk->vkCmdWriteTimestamp(               //
 	    render->r->cmd,                    //
@@ -566,11 +611,7 @@ render_compute_layers(struct render_compute *render,
 	calc_dispatch_dims_1_view(*view, &w, &h);
 	assert(w != 0 && h != 0);
 
-	vk->vkCmdDispatch( //
-	    r->cmd,        //
-	    w,             // groupCountX
-	    h,             // groupCountY
-	    1);            // groupCountZ
+	dispatch(render, do_timewarp ? "layer_timewarp" : "layer", w, h, 1);
 }
 
 void
@@ -790,11 +831,7 @@ render_compute_clear(struct render_compute *render,
 	calc_dispatch_dims_views(views, render->r->view_count, &w, &h);
 	assert(w != 0 && h != 0);
 
-	vk->vkCmdDispatch(  //
-	    r->cmd,         //
-	    w,              // groupCountX
-	    h,              // groupCountY
-	    r->view_count); // groupCountZ
+	dispatch(render, "clear", w, h, r->view_count);
 
 	VkImageMemoryBarrier memoryBarrier = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,

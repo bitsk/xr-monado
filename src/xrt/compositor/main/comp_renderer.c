@@ -1067,6 +1067,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	VkResult res = VK_SUCCESS;
 	if (use_compute) {
 		render_compute_init(&render_c, &c->nr);
+		render_c.profile_passes = timing && c->base.vk.features.timestamp_valid_bits > 0;
 		res = dispatch_compute(r, &render_c, &frame_state, fov_source);
 	} else {
 		render_gfx_init(&render_g, &c->nr);
@@ -1153,6 +1154,10 @@ comp_renderer_draw(struct comp_renderer *r)
 	res = renderer_wait_for_last_fence(r);
 	VK_CHK_WITH_RET(res, "vkWaitForFences(frame)", XRT_ERROR_VULKAN);
 	if (timing) phases[4] = os_monotonic_get_ns();
+	if (render_c.profile_passes) {
+		res = render_compute_log_passes(&render_c, frame_id);
+		VK_CHK_WITH_RET(res, "render_compute_log_passes", XRT_ERROR_VULKAN);
+	}
 
 	/*
 	 * Free any resources and finalize the scratch images,
