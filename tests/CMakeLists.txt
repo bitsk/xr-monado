@@ -22,6 +22,7 @@ set(tests
     tests_vector
     tests_worker
     tests_pose
+    tests_a081_prediction
     tests_vec3_angle
 	)
 if(XRT_HAVE_D3D11)
@@ -67,6 +68,8 @@ target_link_libraries(tests_quatexpmap PRIVATE aux_math)
 target_link_libraries(tests_rational PRIVATE aux_math)
 target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_pose PRIVATE aux_math)
+target_link_libraries(tests_a081_prediction PRIVATE aux_math)
+target_include_directories(tests_a081_prediction PRIVATE ../src/xrt/targets/common)
 target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
 target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
 target_link_libraries(tests_vec3_angle PRIVATE aux_math)

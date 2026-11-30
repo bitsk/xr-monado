@@ -9,7 +9,7 @@
 #include "util/u_logging.h"
 #include <xr/head/production-v2/a081_tracking_client.h>
 #include <xr/head/production-v2/a081_qvr_pose.h>
-#include "a081_eye_origin.h"
+#include "a081_pose_prediction.h"
 #include <errno.h>
 #include <math.h>
 #include <poll.h>
@@ -22,6 +22,7 @@
 
 struct a081 {
 	struct xrt_device base;
+	const struct qiyu_hmd_profile *profile;
 	pthread_mutex_t mutex;
 	pthread_t thread;
 	atomic_bool running;
@@ -164,17 +165,15 @@ void a081_qvr_pose_timing(struct xrt_device *xdev, char *buffer, unsigned size)
 
 static xrt_result_t get_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at, struct xrt_space_relation *out)
 {
-	(void)at; // This endpoint publishes the measured state; its runtime owns future prediction.
 	struct a081 *d = (struct a081 *)xdev;
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
-	memset(out, 0, sizeof(*out)); out->pose.orientation.w = 1;
 	pthread_mutex_lock(&d->mutex);
-	if (atomic_load(&d->running) && d->sample_time_ns > 0) {
-		*out = d->stock_relation;
-		if (qiyu_profile_for_serial(xdev->serial) == &qiyu_a081_profile)
-			a081_eye_center_relation(out);
-	}
+	const int64_t sample_ns = atomic_load(&d->running) ? d->sample_time_ns : 0;
+	const struct xrt_space_relation body = d->stock_relation;
 	pthread_mutex_unlock(&d->mutex);
+
+	a081_head_at(d->profile, &body, sample_ns, os_monotonic_get_ns(), at,
+	             xdev->hmd->screens[0].nominal_frame_interval_ns, out);
 	return XRT_SUCCESS;
 }
 
@@ -211,6 +210,7 @@ struct xrt_device *a081_create(void)
 	}
 	const struct qiyu_hmd_profile *profile = qiyu_selected_profile();
 	struct a081 *d = U_DEVICE_ALLOCATE(struct a081, U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE, 1, 0);
+	d->profile = profile;
 	atomic_init(&d->running, false);
 	pthread_mutex_init(&d->mutex, NULL);
 	const char *pose_profile = getenv("A081_QVR_POSE_PROFILE");
@@ -248,8 +248,8 @@ struct xrt_device *a081_create(void)
 	}
 	a081_setup_optics(xdev);
 	U_LOG_I("%s stock optical map: display FOV, RGB polynomial, panel overscan scale; physical acceptance pending", profile->model);
-	U_LOG_W("%s QVR pose: SDK android-portrait-v1, %s; metric factory calibration; physical acceptance pending; OEM motion state for runtime prediction", profile->model,
-	        profile == &qiyu_a081_profile ? "factory body-to-eye extrinsic, shared tracking world; OpenVR applies it after prediction" : "raw tracking origin");
+	U_LOG_I("%s QVR pose: SDK android-portrait-v1, model factory body-to-eye in shared world; "
+	        "native XRT predicts body at query time; OpenVR submits the measured body", profile->model);
 	atomic_store(&d->running, true);
 	if (pthread_create(&d->thread, NULL, read_tracking_stream, d)) { destroy(xdev); return NULL; }
 	d->started = true;
