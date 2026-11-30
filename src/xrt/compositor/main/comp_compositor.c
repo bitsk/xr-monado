@@ -147,8 +147,6 @@ compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_sessi
 		    !compositor_init_swapchain(c) ||
 		    !compositor_init_renderer(c)) {
 			COMP_ERROR(c, "Failed to init compositor %p", (void *)c);
-			c->base.base.base.destroy(&c->base.base.base);
-
 			return XRT_ERROR_VULKAN;
 		}
 		comp_target_set_title(c->target, WINDOW_TITLE);
@@ -1055,6 +1053,9 @@ compositor_init_renderer(struct comp_compositor *c)
 	COMP_TRACE_MARKER();
 
 	c->r = comp_renderer_create(c, c->view_extents);
+	if (c->r == NULL) {
+		return false;
+	}
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	c->peek = comp_window_peek_create(c);
@@ -1062,7 +1063,7 @@ compositor_init_renderer(struct comp_compositor *c)
 	c->peek = NULL;
 #endif
 
-	return c->r != NULL;
+	return true;
 }
 
 static xrt_result_t

@@ -311,7 +311,7 @@ wait_frame(struct os_precise_sleeper *sleeper, struct xrt_compositor *xc, int64_
 	xrt_comp_mark_frame(xc, frame_id, XRT_COMPOSITOR_FRAME_POINT_WOKE, now_ns);
 }
 
-static void
+static xrt_result_t
 update_session_state_locked(struct multi_system_compositor *msc)
 {
 	struct xrt_compositor *xc = &msc->xcn->base;
@@ -334,21 +334,21 @@ update_session_state_locked(struct multi_system_compositor *msc)
 
 	switch (msc->sessions.state) {
 	case MULTI_SYSTEM_STATE_INIT_WARM_START:
-		// Produce at least one frame on init.
-		msc->sessions.state = MULTI_SYSTEM_STATE_STOPPING;
-		xrt_comp_begin_session(xc, &begin_session_info);
-		U_LOG_I("Doing warm start, %u active app session(s).", (uint32_t)msc->sessions.active_count);
-		break;
-
-	case MULTI_SYSTEM_STATE_STOPPED:
-		if (msc->sessions.active_count == 0) {
+	case MULTI_SYSTEM_STATE_STOPPED: {
+		bool warm_start = msc->sessions.state == MULTI_SYSTEM_STATE_INIT_WARM_START;
+		if (!warm_start && msc->sessions.active_count == 0) {
 			break;
 		}
-
-		msc->sessions.state = MULTI_SYSTEM_STATE_RUNNING;
-		xrt_comp_begin_session(xc, &begin_session_info);
-		U_LOG_I("Started native session, %u active app session(s).", (uint32_t)msc->sessions.active_count);
+		xrt_result_t ret = xrt_comp_begin_session(xc, &begin_session_info);
+		if (ret != XRT_SUCCESS) {
+			msc->sessions.state = MULTI_SYSTEM_STATE_STOPPED;
+			return ret;
+		}
+		msc->sessions.state = warm_start ? MULTI_SYSTEM_STATE_STOPPING : MULTI_SYSTEM_STATE_RUNNING;
+		U_LOG_I("%s native session, %u active app session(s).", warm_start ? "Warm-started" : "Started",
+		        (uint32_t)msc->sessions.active_count);
 		break;
+	}
 
 	case MULTI_SYSTEM_STATE_RUNNING:
 		if (msc->sessions.active_count > 0) {
@@ -379,6 +379,7 @@ update_session_state_locked(struct multi_system_compositor *msc)
 		msc->sessions.state = MULTI_SYSTEM_STATE_STOPPING;
 		assert(false);
 	}
+	return XRT_SUCCESS;
 }
 
 static int
@@ -404,7 +405,11 @@ multi_main_loop(struct multi_system_compositor *msc)
 	while (os_thread_helper_is_running_locked(&msc->oth)) {
 
 		// Updates msc->sessions.active depending on active client sessions.
-		update_session_state_locked(msc);
+		ret = update_session_state_locked(msc);
+		if (ret != XRT_SUCCESS) {
+			U_LOG_E("Could not start native compositor session: %d", ret);
+			break;
+		}
 
 		if (msc->sessions.state == MULTI_SYSTEM_STATE_STOPPED) {
 			// Sleep and wait to be signaled.

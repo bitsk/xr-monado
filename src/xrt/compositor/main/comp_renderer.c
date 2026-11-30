@@ -688,7 +688,6 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 		pre_rotate = true;
 	}
 
-	// @todo: is it safe to fail here?
 	if (!render_distortion_images_ensure(&r->c->nr, &r->c->base.vk, r->c->xdev, pre_rotate))
 		return false;
 
@@ -707,7 +706,7 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 }
 
 //! Create renderer and initialize non-image-dependent members
-static void
+static bool
 renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scratch_extent)
 {
 	COMP_TRACE_MARKER();
@@ -727,11 +726,8 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	    VK_FORMAT_R8G8B8A8_SRGB);   // format
 	if (!bret) {
 		COMP_ERROR(c, "chl_scratch_ensure: false");
-		assert(bret && "Whelp, can't return a error. But should never really fail.");
+		return false;
 	}
-
-	// Try to early-allocate these, in case we can.
-	renderer_ensure_images_and_renderings(r, false);
 
 	struct vk_bundle *vk = &r->c->base.vk;
 
@@ -742,8 +738,9 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	    scratch_extent);             //
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(c, "comp_mirror_init: %s", vk_result_string(ret));
-		assert(false && "Whelp, can't return a error. But should never really fail.");
+		return false;
 	}
+	return true;
 }
 
 static XRT_CHECK_RESULT VkResult
@@ -1260,8 +1257,14 @@ comp_renderer_create(struct comp_compositor *c, VkExtent2D scratch_extent)
 {
 	struct comp_renderer *r = U_TYPED_CALLOC(struct comp_renderer);
 
-	renderer_init(r, c, scratch_extent);
-
+	if (r == NULL || !renderer_init(r, c, scratch_extent)) {
+		free(r);
+		return NULL;
+	}
+	// Ready targets create their pacing state together with their first image set.
+	if (comp_target_check_ready(c->target) && !renderer_ensure_images_and_renderings(r, false)) {
+		comp_renderer_destroy(&r);
+	}
 	return r;
 }
 
