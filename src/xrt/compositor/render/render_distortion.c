@@ -220,21 +220,21 @@ create_and_fill_in_distortion_buffer_for_view(struct vk_bundle *vk,
 	VkDeviceSize size = sizeof(struct texture);
 
 	ret = render_buffer_init(vk, r_buffer, usage_flags, properties, size);
-	VK_CHK_WITH_GOTO(ret, "render_buffer_init", err_buffers);
+	VK_CHK_AND_RET(ret, "render_buffer_init");
 	VK_NAME_BUFFER(vk, r_buffer->buffer, "distortion r_buffer");
 	ret = render_buffer_init(vk, g_buffer, usage_flags, properties, size);
-	VK_CHK_WITH_GOTO(ret, "render_buffer_init", err_buffers);
+	VK_CHK_AND_RET(ret, "render_buffer_init");
 	VK_NAME_BUFFER(vk, g_buffer->buffer, "distortion g_buffer");
 	ret = render_buffer_init(vk, b_buffer, usage_flags, properties, size);
-	VK_CHK_WITH_GOTO(ret, "render_buffer_init", err_buffers);
+	VK_CHK_AND_RET(ret, "render_buffer_init");
 	VK_NAME_BUFFER(vk, b_buffer->buffer, "distortion b_buffer");
 
 	ret = render_buffer_map(vk, r_buffer);
-	VK_CHK_WITH_GOTO(ret, "render_buffer_map", err_buffers);
+	VK_CHK_AND_RET(ret, "render_buffer_map");
 	ret = render_buffer_map(vk, g_buffer);
-	VK_CHK_WITH_GOTO(ret, "render_buffer_map", err_buffers);
+	VK_CHK_AND_RET(ret, "render_buffer_map");
 	ret = render_buffer_map(vk, b_buffer);
-	VK_CHK_WITH_GOTO(ret, "render_buffer_map", err_buffers);
+	VK_CHK_AND_RET(ret, "render_buffer_map");
 
 	struct texture *r = r_buffer->mapped;
 	struct texture *g = g_buffer->mapped;
@@ -259,7 +259,9 @@ create_and_fill_in_distortion_buffer_for_view(struct vk_bundle *vk,
 			struct xrt_uv_triplet result;
 			xrt_result_t xret = xrt_device_compute_distortion(xdev, view, uv.x, uv.y, &result);
 			if (xret != XRT_SUCCESS) {
-				VK_CHK_WITH_GOTO(VK_ERROR_UNKNOWN, "xrt_device_compute_distortion", err_buffers);
+				VK_ERROR(vk, "Distortion lookup failed for view %u at texel (%d, %d): %d",
+				         view, col, row, xret);
+				return VK_ERROR_INITIALIZATION_FAILED;
 			}
 
 			r->pixels[row][col] = result.r;
@@ -273,13 +275,6 @@ create_and_fill_in_distortion_buffer_for_view(struct vk_bundle *vk,
 	render_buffer_unmap(vk, b_buffer);
 
 	return VK_SUCCESS;
-
-err_buffers:
-	render_buffer_fini(vk, r_buffer);
-	render_buffer_fini(vk, g_buffer);
-	render_buffer_fini(vk, b_buffer);
-
-	return ret;
 }
 
 static bool
@@ -288,10 +283,10 @@ render_distortion_buffer_init(struct render_resources *r,
                               struct xrt_device *xdev,
                               bool pre_rotate)
 {
-	struct render_buffer bufs[RENDER_DISTORTION_IMAGES_SIZE];
-	VkDeviceMemory device_memories[RENDER_DISTORTION_IMAGES_SIZE];
-	VkImage images[RENDER_DISTORTION_IMAGES_SIZE];
-	VkImageView image_views[RENDER_DISTORTION_IMAGES_SIZE];
+	struct render_buffer bufs[RENDER_DISTORTION_IMAGES_SIZE] = {0};
+	VkDeviceMemory device_memories[RENDER_DISTORTION_IMAGES_SIZE] = {0};
+	VkImage images[RENDER_DISTORTION_IMAGES_SIZE] = {0};
+	VkImageView image_views[RENDER_DISTORTION_IMAGES_SIZE] = {0};
 	VkCommandBuffer upload_buffer = VK_NULL_HANDLE;
 	VkResult ret;
 
@@ -343,7 +338,7 @@ render_distortion_buffer_init(struct render_resources *r,
 	}
 
 	ret = vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, pool, upload_buffer);
-	VK_CHK_WITH_GOTO(ret, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked", err_cmd);
+	VK_CHK_WITH_GOTO(ret, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked", err_unlock);
 
 	vk_cmd_pool_unlock(pool);
 
