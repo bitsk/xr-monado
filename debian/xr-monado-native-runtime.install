@@ -1,0 +1,3 @@
+usr/lib/*/libopenxr_monado.so
+usr/share/openxr/1/openxr_monado.json
+usr/lib/*/libmonado.so*

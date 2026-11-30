@@ -1,21 +1,21 @@
 # Copyright 2020-2021, Collabora, Ltd.
 # SPDX-License-Identifier: BSL-1.0
 
+if(XRT_HAVE_LINUX)
+	add_library(monado-service-lib SHARED service.c)
+	set_target_properties(monado-service-lib PROPERTIES OUTPUT_NAME monado-service VERSION 1 SOVERSION 1)
+	target_link_options(monado-service-lib PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/service.map")
+	install(TARGETS monado-service-lib LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT NativeService NAMELINK_SKIP)
+else()
+	add_library(monado-service-lib STATIC service.c)
+endif()
+add_sanitizers(monado-service-lib)
+target_link_libraries(monado-service-lib PRIVATE aux_util aux_util_debug_gui st_prober ipc_server target_lists target_instance)
+
 add_executable(monado-service main.c)
 add_sanitizers(monado-service)
-
-target_link_libraries(
-	monado-service
-	PRIVATE
-		aux_util
-		aux_util_debug_gui
-		st_prober
-		ipc_server
-		target_lists
-		target_instance
-	)
-
-install(TARGETS monado-service RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+target_link_libraries(monado-service PRIVATE monado-service-lib)
+install(TARGETS monado-service RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT NativeService)
 
 if(XRT_HAVE_SYSTEMD)
 	set(SERVICE_INPUT "${CMAKE_CURRENT_SOURCE_DIR}/monado.in.service")
@@ -99,9 +99,9 @@ if(XRT_INSTALL_SYSTEMD_UNIT_FILES OR XRT_INSTALL_ABSOLUTE_SYSTEMD_UNIT_FILES)
 endif()
 
 if(XRT_HAVE_SDL2)
-	target_link_libraries(monado-service PRIVATE st_gui xrt-external-imgui-sdl2 aux_ogl)
+	target_link_libraries(monado-service-lib PRIVATE st_gui xrt-external-imgui-sdl2 aux_ogl)
 
 	if(XRT_BUILD_DRIVER_QWERTY)
-		target_link_libraries(monado-service PRIVATE drv_qwerty_includes)
+		target_link_libraries(monado-service-lib PRIVATE drv_qwerty_includes)
 	endif()
 endif()

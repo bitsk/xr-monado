@@ -1,3 +1,11 @@
+monado-xr (25.0.0+xr32~lumen1) unstable; urgency=medium
+
+  * Package the native OpenXR IPC runtime, service library, headset driver and
+    direct Vulkan compositor alongside the SteamVR provider.
+  * Select the runtime per client and leave the installed runtime selector alone.
+
+ -- bits <bigbits@hackx.cc>  Mon, 30 Nov 2026 13:08:36 +0800
+
 monado-xr (25.0.0+xr31) unstable; urgency=medium
 
   * Format continuous pose samples only during diagnostic recording.

@@ -140,6 +140,7 @@ elseif(NOT ANDROID)
 		${_extra_args} ${_libmonado_arg}
 		RUNTIME_TARGET ${RUNTIME_TARGET}
 		DESTINATION share/openxr/${XR_API_MAJOR}
+		COMPONENT Runtime
 		RELATIVE_RUNTIME_DIR ${CMAKE_INSTALL_LIBDIR}
 		)
 	install(
