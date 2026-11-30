@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 #include "qiyu_hmd_profile.h"
+#include "xr_input_switch.hpp"
 #include <xr/controller/a081_controller_pose_wire.h>
 #include <xr/device/a081_controller_haptics.h>
 #include <algorithm>
@@ -207,7 +208,18 @@ public:
                 }
             }
         }
-        if (publish_devices) { left.publish(); right.publish(); }
+        if (publish_devices) {
+            left.publish();
+            right.publish();
+            // The shared hand/controller provider publishes its own status after
+            // frame(false). A controller-only session owns the same shell feed.
+            const bool left_valid = controls_valid(0);
+            const bool right_valid = controls_valid(1);
+            physical_input.frame(left_valid || right_valid, false, false, false, false, false);
+            physical_input.report(pose(0).poseIsValid, pose(1).poseIsValid, false, false, 0, 0,
+                                  true, left_valid, right_valid,
+                                  left_valid && inputs(0).system_click, right_valid && inputs(1).system_click);
+        }
     }
     bool haptic(const vr::VREvent_HapticVibration_t &event)
     {
@@ -390,6 +402,7 @@ private:
     int fd = -1, haptic_fd = -1;
     sockaddr_un haptic_address{};
     uint64_t haptic_until[2]{};
+    XRInputSwitch physical_input;
     bool enabled = false;
     char path[sizeof(sockaddr_un::sun_path)]{};
 };
