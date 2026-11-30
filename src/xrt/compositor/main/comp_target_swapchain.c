@@ -31,20 +31,7 @@
  *
  */
 
-/*
- * For all direct mode outputs 2 is what we want since we want to run
- * lockstep with the display. Most direct mode swapchains only supports
- * FIFO mode, and since there is no commonly available Vulkan API to
- * wait for a specific VBLANK event, even just the latest, we can set
- * the number of images to two and then acquire immediately after
- * present. Since the old images are being displayed and the new can't
- * be flipped this will block until the flip has gone through. Crude but
- * works well enough on both AMD(Mesa) and Nvidia(Blob).
- *
- * When not in direct mode and display to a composited window we
- * probably want 3, but most compositors on Linux sets the minImageCount
- * to 3 anyways so we get what we want.
- */
+// Window-system targets also apply the minimum and maximum reported by their surface.
 DEBUG_GET_ONCE_NUM_OPTION(preferred_at_least_image_count, "XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT", 2)
 DEBUG_GET_ONCE_BOOL_OPTION(a081_frame_timing, "XRT_A081_COMPOSITOR_TIMING", false)
 
@@ -200,10 +187,12 @@ select_extent(struct comp_target_swapchain *cts, VkSurfaceCapabilitiesKHR caps, 
 }
 
 static uint32_t
-select_image_count(struct comp_target_swapchain *cts,
-                   VkSurfaceCapabilitiesKHR caps,
-                   uint32_t preferred_at_least_image_count)
+select_image_count(struct comp_target_swapchain *cts, VkSurfaceCapabilitiesKHR caps)
 {
+	// With two images, direct FIFO can block acquire while the display still owns the previous frame.
+	const bool direct_fifo = cts->display != VK_NULL_HANDLE && cts->present_mode == VK_PRESENT_MODE_FIFO_KHR;
+	const uint32_t preferred_at_least_image_count = direct_fifo ? 3 : debug_get_num_option_preferred_at_least_image_count();
+
 	// Min is equals to or greater to what we prefer, pick min then.
 	if (caps.minImageCount >= preferred_at_least_image_count) {
 		return caps.minImageCount;
@@ -636,10 +625,7 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 		extent.height = w2;
 	}
 
-	const uint32_t preferred_at_least_image_count = debug_get_num_option_preferred_at_least_image_count();
-
-	// Get the image count.
-	uint32_t image_count = select_image_count(cts, surface_caps, preferred_at_least_image_count);
+	uint32_t image_count = select_image_count(cts, surface_caps);
 
 	/*
 	 * VUID-VkSwapchainCreateInfoKHR-compositeAlpha-01280
