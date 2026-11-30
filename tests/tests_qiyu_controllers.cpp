@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "catch_amalgamated.hpp"
-#include "qiyu_controller_sample.hpp"
+#include "qiyu_controller_receiver.hpp"
 
 TEST_CASE("Qiyu accepts separate hand sequences and ages Nordic controls independently of SDK tracking")
 {
@@ -93,4 +93,61 @@ TEST_CASE("Qiyu composes the accepted local ray origin after the SDK forward cor
 	CHECK(a.position.z == Catch::Approx(2.978));
 	CHECK(g.orientation.y == 1);
 	CHECK(a.orientation.y == g.orientation.y);
+}
+
+TEST_CASE("The controller relay drains while the OpenXR client is idle and reports real disconnects")
+{
+    int peers[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peers) == 0);
+    constexpr int send_buffer = 4096;
+    REQUIRE(setsockopt(peers[0], SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)) == 0);
+    const timeval timeout{2, 0};
+    REQUIRE(setsockopt(peers[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+    qiyu::ControllerReceiver receiver;
+    REQUIRE(receiver.start(peers[1]));
+    a081_controller_pose_packet p{};
+    p.magic = A081_CONTROLLER_POSE_MAGIC;
+    p.version = A081_CONTROLLER_POSE_VERSION;
+    p.bytes = sizeof(p);
+    p.session_id = 1;
+    p.send_monotonic_ns = os_monotonic_get_ns();
+    for (uint64_t i = 1; i <= 700; ++i) {
+        p.hand = i % 2;
+        p.sequence = i;
+        REQUIRE(send(peers[0], &p, sizeof(p), MSG_NOSIGNAL) == sizeof(p));
+    }
+    qiyu::Sample sample{};
+    uint64_t deadline = os_monotonic_get_ns() + 1000000000;
+    xrt_result_t result;
+    do {
+        result = receiver.read(0, sample);
+        if (result != XRT_SUCCESS || sample.packet.sequence == 700) break;
+        os_nanosleep(1000000);
+    } while (uint64_t(os_monotonic_get_ns()) < deadline);
+    REQUIRE(result == XRT_SUCCESS);
+    REQUIRE(sample.packet.sequence == 700);
+    REQUIRE(receiver.read(1, sample) == XRT_SUCCESS);
+    REQUIRE(sample.packet.sequence == 699);
+    REQUIRE_FALSE(sample.trackable);
+    close(peers[0]);
+    deadline = os_monotonic_get_ns() + 1000000000;
+    do {
+        result = receiver.read(0, sample);
+        if (result == XRT_ERROR_IPC_FAILURE) break;
+        os_nanosleep(1000000);
+    } while (uint64_t(os_monotonic_get_ns()) < deadline);
+    CHECK(result == XRT_ERROR_IPC_FAILURE);
+}
+
+TEST_CASE("Retiring an idle controller receiver unblocks its worker and closes the socket")
+{
+    int peers[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peers) == 0);
+    {
+        qiyu::ControllerReceiver receiver;
+        REQUIRE(receiver.start(peers[1]));
+    }
+    char byte;
+    CHECK(recv(peers[0], &byte, 1, MSG_DONTWAIT) == 0);
+    close(peers[0]);
 }

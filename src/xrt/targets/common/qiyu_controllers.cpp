@@ -5,13 +5,10 @@
 #include "util/u_file.h"
 #include "util/u_json.h"
 #include "util/u_logging.h"
-#include "qiyu_controller_sample.hpp"
+#include "qiyu_controller_receiver.hpp"
 #include "qiyu_hmd_profile.h"
 #include <atomic>
-#include <cerrno>
-#include <cinttypes>
 #include <cstring>
-#include <mutex>
 #include <new>
 #include <string>
 #include <sys/socket.h>
@@ -31,50 +28,11 @@ struct Hand {
 };
 
 struct Pair {
-    int fd = -1;
-    bool broken = false;
     std::atomic_uint hands{2};
-    std::mutex mutex;
-    uint64_t session = 0;
-    qiyu::Sample samples[2]{};
+    qiyu::ControllerReceiver receiver;
     xrt_pose grip{}, aim{};
     Hand controllers[2]{};
-    ~Pair() { if (fd >= 0) close(fd); }
 
-    xrt_result_t read(unsigned side, qiyu::Sample &out)
-    {
-        std::lock_guard<std::mutex> guard(mutex);
-        if (broken) return XRT_ERROR_IPC_FAILURE;
-        for (unsigned i = 0; i < 128; ++i) {
-            a081_controller_pose_packet packet;
-            ssize_t bytes = recv(fd, &packet, sizeof(packet), MSG_TRUNC | MSG_DONTWAIT);
-            if (bytes < 0 && errno == EINTR) continue;
-            if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            if (bytes != sizeof(packet)) {
-                U_LOG_E("Controller relay transport: bytes=%zd errno=%d", bytes, bytes < 0 ? errno : 0);
-                broken = true;
-                return XRT_ERROR_IPC_FAILURE;
-            }
-            const uint64_t now = os_monotonic_get_ns();
-            const bool first = session == 0;
-            const char *error = qiyu::consume_packet(samples, session, packet, now);
-            if (error) {
-                U_LOG_E("Controller packet rejected: %s hand=%u seq=%" PRIu64 " flags=%#x send=%" PRIu64
-                        " sample=%" PRIu64 " now=%" PRIu64, error, packet.hand, packet.sequence,
-                        packet.flags, packet.send_monotonic_ns, packet.sample_monotonic_ns, now);
-                broken = true;
-                return XRT_ERROR_IPC_FAILURE;
-            }
-            if (first) {
-                U_LOG_I("Controller first packet: hand=%u seq=%" PRIu64 " age_ns=%" PRIu64
-                        " flags=%#x fresh=%d tracked=%d", packet.hand, packet.sequence,
-                        now - packet.send_monotonic_ns, packet.flags, samples[packet.hand].received_ns != 0,
-                        samples[packet.hand].trackable);
-            }
-        }
-        out = samples[side];
-        return XRT_SUCCESS;
-    }
 };
 
 bool load_vec(const cJSON *object, const char *key, xrt_vec3 &value)
@@ -120,7 +78,7 @@ xrt_result_t update(struct xrt_device *xdev)
 {
     auto &h = *reinterpret_cast<Hand *>(xdev);
     qiyu::Sample s;
-    xrt_result_t result = h.pair->read(h.side, s);
+    xrt_result_t result = h.pair->receiver.read(h.side, s);
     if (result != XRT_SUCCESS) return result;
     const uint64_t now = os_monotonic_get_ns();
     const auto input = qiyu::inputs(s, now);
@@ -154,7 +112,7 @@ xrt_result_t pose(struct xrt_device *xdev, xrt_input_name name, int64_t at, xrt_
     auto &h = *reinterpret_cast<Hand *>(xdev);
     if (name != XRT_INPUT_TOUCH_GRIP_POSE && name != XRT_INPUT_TOUCH_AIM_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
     qiyu::Sample s;
-    xrt_result_t result = h.pair->read(h.side, s);
+    xrt_result_t result = h.pair->receiver.read(h.side, s);
     if (result != XRT_SUCCESS) return result;
     *out = XRT_SPACE_RELATION_ZERO;
     // The SDK provides a measured orientation and position but no derivatives.
@@ -219,16 +177,22 @@ qiyu_controller_pair_create(const char *path, xrt_tracking_origin *origin, xrt_d
     }
     addr.sun_family = AF_UNIX;
     strcpy(addr.sun_path, path);
-    pair->fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (pair->fd < 0 || connect(pair->fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+    const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
         U_LOG_E("Connecting controller relay: %s", strerror(errno));
+        if (fd >= 0) close(fd);
         delete pair;
         return XRT_ERROR_IPC_FAILURE;
     }
     ucred peer{};
     socklen_t len = sizeof(peer);
-    if (getsockopt(pair->fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) < 0 || len != sizeof(peer) || peer.uid != 0) {
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) < 0 || len != sizeof(peer) || peer.uid != 0) {
         U_LOG_E("Controller relay requires the session's root producer");
+        close(fd);
+        delete pair;
+        return XRT_ERROR_IPC_FAILURE;
+    }
+    if (!pair->receiver.start(fd)) {
         delete pair;
         return XRT_ERROR_IPC_FAILURE;
     }
