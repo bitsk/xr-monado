@@ -221,7 +221,7 @@ struct comp_target
 	 *
 	 * @pre @ref has_images() returns true
 	 */
-	VkResult (*acquire)(struct comp_target *ct, uint32_t *out_index);
+	VkResult (*acquire)(struct comp_target *ct, uint32_t slot, uint32_t *out_index);
 
 	/*!
 	 * Present the image at index to the screen.
@@ -447,11 +447,11 @@ comp_target_has_images(struct comp_target *ct)
  * @ingroup comp_main
  */
 static inline VkResult
-comp_target_acquire(struct comp_target *ct, uint32_t *out_index)
+comp_target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index)
 {
 	COMP_TRACE_MARKER();
 
-	return ct->acquire(ct, out_index);
+	return ct->acquire(ct, slot, out_index);
 }
 
 /*!

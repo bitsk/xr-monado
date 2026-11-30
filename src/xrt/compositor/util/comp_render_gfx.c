@@ -871,7 +871,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 	cmd_barrier_view_squash_images(                    //
 	    render->r->vk,                                 //
 	    d,                                             //
-	    render->r->cmd,                                // cmd
+	    render->r->frame->cmd,                                // cmd
 	    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,          // src_access_mask
 	    VK_ACCESS_SHADER_READ_BIT,                     // dst_access_mask
 	    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,      // transition_from

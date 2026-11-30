@@ -81,10 +81,14 @@ create_implicit_render_pass(struct vk_bundle *vk,
 	    },
 	};
 
-	/*
-	 * We don't use any VkSubpassDependency structs, instead relying on the
-	 * implicit dependencies inserted by the runtime implementation.
-	 */
+	// Chain the acquire semaphore wait to the attachment's first layout transition.
+	VkSubpassDependency acquire = {
+	    .srcSubpass = VK_SUBPASS_EXTERNAL,
+	    .dstSubpass = 0,
+	    .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	    .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+	};
 
 	VkRenderPassCreateInfo render_pass_info = {
 	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
@@ -92,8 +96,8 @@ create_implicit_render_pass(struct vk_bundle *vk,
 	    .pAttachments = attachments,
 	    .subpassCount = ARRAY_SIZE(subpasses),
 	    .pSubpasses = subpasses,
-	    .dependencyCount = 0,
-	    .pDependencies = NULL,
+	    .dependencyCount = 1,
+	    .pDependencies = &acquire,
 	};
 
 	VkRenderPass render_pass = VK_NULL_HANDLE;
@@ -301,7 +305,7 @@ dispatch_no_vbo(struct render_gfx *render, uint32_t vertex_count, VkPipeline pip
 
 	VkDescriptorSet descriptor_sets[1] = {descriptor_set};
 	vk->vkCmdBindDescriptorSets(             //
-	    r->cmd,                              //
+	    r->frame->cmd,                              //
 	    VK_PIPELINE_BIND_POINT_GRAPHICS,     // pipelineBindPoint
 	    r->gfx.layer.shared.pipeline_layout, // layout
 	    0,                                   // firstSet
@@ -311,14 +315,14 @@ dispatch_no_vbo(struct render_gfx *render, uint32_t vertex_count, VkPipeline pip
 	    NULL);                               // pDynamicOffsets
 
 	vk->vkCmdBindPipeline(               //
-	    r->cmd,                          //
+	    r->frame->cmd,                          //
 	    VK_PIPELINE_BIND_POINT_GRAPHICS, // pipelineBindPoint
 	    pipeline);                       //
 
 	// This pipeline doesn't have any VBO input or indices.
 
 	vk->vkCmdDraw(    //
-	    r->cmd,       //
+	    r->frame->cmd,       //
 	    vertex_count, // vertexCount
 	    1,            // instanceCount
 	    0,            // firstVertex
@@ -963,7 +967,7 @@ render_gfx_init(struct render_gfx *render, struct render_resources *r)
 	render->r = r;
 
 	// Used to sub-allocate UBOs from, restart from scratch each frame.
-	render_sub_alloc_tracker_init(&render->ubo_tracker, &r->gfx.shared_ubo);
+	render_sub_alloc_tracker_init(&render->ubo_tracker, &r->frame->gfx_ubo);
 
 	return true;
 }
@@ -974,7 +978,7 @@ render_gfx_begin(struct render_gfx *render)
 	struct vk_bundle *vk = vk_from_render(render);
 	VkResult ret;
 
-	ret = vk->vkResetCommandPool(vk->device, render->r->cmd_pool, 0);
+	ret = vk->vkResetCommandPool(vk->device, render->r->frame->cmd_pool, 0);
 	VK_CHK_WITH_RET(ret, "vkResetCommandPool", false);
 
 
@@ -984,20 +988,20 @@ render_gfx_begin(struct render_gfx *render)
 	};
 
 	ret = vk->vkBeginCommandBuffer( //
-	    render->r->cmd,             //
+	    render->r->frame->cmd,             //
 	    &begin_info);               //
 	VK_CHK_WITH_RET(ret, "vkResetCommandPool", false);
 
 	vk->vkCmdResetQueryPool(   //
-	    render->r->cmd,        //
-	    render->r->query_pool, //
+	    render->r->frame->cmd,        //
+	    render->r->frame->query_pool, //
 	    0,                     // firstQuery
 	    2);                    // queryCount
 
 	vk->vkCmdWriteTimestamp(               //
-	    render->r->cmd,                    //
+	    render->r->frame->cmd,                    //
 	    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, // pipelineStage
-	    render->r->query_pool,             //
+	    render->r->frame->query_pool,             //
 	    0);                                // query
 
 	return true;
@@ -1010,31 +1014,32 @@ render_gfx_end(struct render_gfx *render)
 	VkResult ret;
 
 	vk->vkCmdWriteTimestamp(                  //
-	    render->r->cmd,                       //
+	    render->r->frame->cmd,                       //
 	    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // pipelineStage
-	    render->r->query_pool,                //
+	    render->r->frame->query_pool,                //
 	    1);                                   // query
 
-	ret = vk->vkEndCommandBuffer(render->r->cmd);
+	ret = vk->vkEndCommandBuffer(render->r->frame->cmd);
 	VK_CHK_WITH_RET(ret, "vkEndCommandBuffer", false);
 
 	return true;
 }
 
-void
+VkResult
 render_gfx_fini(struct render_gfx *render)
 {
 	struct vk_bundle *vk = vk_from_render(render);
 	struct render_resources *r = render->r;
 
 	// Reclaim all descriptor sets.
-	vk->vkResetDescriptorPool(              //
+	VkResult ret = vk->vkResetDescriptorPool(              //
 	    vk->device,                         //
-	    r->gfx.ubo_and_src_descriptor_pool, //
+	    r->frame->descriptor_pool, //
 	    0);                                 //
 
 	// This "reclaims" the allocated UBOs.
 	U_ZERO(render);
+	return ret;
 }
 
 
@@ -1060,7 +1065,7 @@ render_gfx_begin_target(struct render_gfx *render,
 
 	begin_render_pass(  //
 	    vk,             //
-	    render->r->cmd, //
+	    render->r->frame->cmd, //
 	    render_pass,    //
 	    framebuffer,    //
 	    extent.width,   //
@@ -1079,7 +1084,7 @@ render_gfx_end_target(struct render_gfx *render)
 	render->rtr = NULL;
 
 	// Stop the [shared] render pass.
-	vk->vkCmdEndRenderPass(render->r->cmd);
+	vk->vkCmdEndRenderPass(render->r->frame->cmd);
 }
 
 void
@@ -1105,7 +1110,7 @@ render_gfx_begin_view(struct render_gfx *render, uint32_t view, const struct ren
 	    .maxDepth = 1.0f,
 	};
 
-	vk->vkCmdSetViewport(render->r->cmd, //
+	vk->vkCmdSetViewport(render->r->frame->cmd, //
 	                     0,              // firstViewport
 	                     1,              // viewportCount
 	                     &viewport);     //
@@ -1127,7 +1132,7 @@ render_gfx_begin_view(struct render_gfx *render, uint32_t view, const struct ren
 	        },
 	};
 
-	vk->vkCmdSetScissor(render->r->cmd, //
+	vk->vkCmdSetScissor(render->r->frame->cmd, //
 	                    0,              // firstScissor
 	                    1,              // scissorCount
 	                    &scissor);      //
@@ -1157,7 +1162,7 @@ render_gfx_mesh_alloc_and_write(struct render_gfx *render,
 	    r->mesh.src_binding,                //
 	    src_sampler,                        //
 	    src_image_view,                     //
-	    r->gfx.ubo_and_src_descriptor_pool, //
+	    r->frame->descriptor_pool, //
 	    r->mesh.descriptor_set_layout,      //
 	    out_descriptor_set);                //
 }
@@ -1175,7 +1180,7 @@ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescripto
 
 	VkDescriptorSet descriptor_sets[1] = {descriptor_set};
 	vk->vkCmdBindDescriptorSets(         //
-	    r->cmd,                          //
+	    r->frame->cmd,                          //
 	    VK_PIPELINE_BIND_POINT_GRAPHICS, // pipelineBindPoint
 	    r->mesh.pipeline_layout,         // layout
 	    0,                               // firstSet
@@ -1189,7 +1194,7 @@ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescripto
 	    do_timewarp ? render->rtr->rgrp->mesh.pipeline_timewarp : render->rtr->rgrp->mesh.pipeline;
 
 	vk->vkCmdBindPipeline(               //
-	    r->cmd,                          //
+	    r->frame->cmd,                          //
 	    VK_PIPELINE_BIND_POINT_GRAPHICS, // pipelineBindPoint
 	    pipeline);                       // pipeline
 
@@ -1203,7 +1208,7 @@ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescripto
 	assert(ARRAY_SIZE(buffers) == ARRAY_SIZE(offsets));
 
 	vk->vkCmdBindVertexBuffers( //
-	    r->cmd,                 //
+	    r->frame->cmd,                 //
 	    0,                      // firstBinding
 	    ARRAY_SIZE(buffers),    // bindingCount
 	    buffers,                // pBuffers
@@ -1216,13 +1221,13 @@ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescripto
 
 	if (r->mesh.index_count_total > 0) {
 		vk->vkCmdBindIndexBuffer(  //
-		    r->cmd,                //
+		    r->frame->cmd,                //
 		    r->mesh.ibo.buffer,    // buffer
 		    0,                     // offset
 		    VK_INDEX_TYPE_UINT32); // indexType
 
 		vk->vkCmdDrawIndexed(                  //
-		    r->cmd,                            //
+		    r->frame->cmd,                            //
 		    r->mesh.index_counts[mesh_index],  // indexCount
 		    1,                                 // instanceCount
 		    r->mesh.index_offsets[mesh_index], // firstIndex
@@ -1230,7 +1235,7 @@ render_gfx_mesh_draw(struct render_gfx *render, uint32_t mesh_index, VkDescripto
 		    0);                                // firstInstance
 	} else {
 		vk->vkCmdDraw(            //
-		    r->cmd,               //
+		    r->frame->cmd,               //
 		    r->mesh.vertex_count, // vertexCount
 		    1,                    // instanceCount
 		    0,                    // firstVertex
@@ -1262,7 +1267,7 @@ render_gfx_layer_cylinder_alloc_and_write(struct render_gfx *render,
 	    RENDER_BINDING_LAYER_SHARED_SRC,           // src_binding
 	    src_sampler,                               //
 	    src_image_view,                            //
-	    r->gfx.ubo_and_src_descriptor_pool,        //
+	    r->frame->descriptor_pool,        //
 	    r->gfx.layer.shared.descriptor_set_layout, //
 	    out_descriptor_set);                       //
 }
@@ -1284,7 +1289,7 @@ render_gfx_layer_equirect2_alloc_and_write(struct render_gfx *render,
 	    RENDER_BINDING_LAYER_SHARED_SRC,           // src_binding
 	    src_sampler,                               //
 	    src_image_view,                            //
-	    r->gfx.ubo_and_src_descriptor_pool,        //
+	    r->frame->descriptor_pool,        //
 	    r->gfx.layer.shared.descriptor_set_layout, //
 	    out_descriptor_set);                       //
 }
@@ -1306,7 +1311,7 @@ render_gfx_layer_projection_alloc_and_write(struct render_gfx *render,
 	    RENDER_BINDING_LAYER_SHARED_SRC,           // src_binding
 	    src_sampler,                               //
 	    src_image_view,                            //
-	    r->gfx.ubo_and_src_descriptor_pool,        //
+	    r->frame->descriptor_pool,        //
 	    r->gfx.layer.shared.descriptor_set_layout, //
 	    out_descriptor_set);                       //
 }
@@ -1328,7 +1333,7 @@ render_gfx_layer_quad_alloc_and_write(struct render_gfx *render,
 	    RENDER_BINDING_LAYER_SHARED_SRC,           // src_binding
 	    src_sampler,                               //
 	    src_image_view,                            //
-	    r->gfx.ubo_and_src_descriptor_pool,        //
+	    r->frame->descriptor_pool,        //
 	    r->gfx.layer.shared.descriptor_set_layout, //
 	    out_descriptor_set);                       //
 }

@@ -378,7 +378,12 @@ comp_scratch_single_images_get(struct comp_scratch_single_images *cssi, uint32_t
 void
 comp_scratch_single_images_done(struct comp_scratch_single_images *cssi)
 {
-	uint32_t last = indices_done(&cssi->indices);
+	comp_scratch_single_images_publish(cssi, indices_done(&cssi->indices));
+}
+
+void
+comp_scratch_single_images_publish(struct comp_scratch_single_images *cssi, uint32_t last)
+{
 
 	assert(cssi->info.width > 0);
 	assert(cssi->info.height > 0);

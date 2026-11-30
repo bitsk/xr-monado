@@ -163,13 +163,13 @@ struct chl_scratch_state
  * @memberof chl_scratch_state
  */
 static inline void
-chl_scratch_state_init_and_get(struct chl_scratch_state *scratch_state, struct chl_scratch *scratch)
+chl_scratch_state_init(struct chl_scratch_state *scratch_state, struct chl_scratch *scratch, uint32_t index)
 {
 	U_ZERO(scratch_state);
 
 	// Loop over all the of the images in the scratch view.
 	for (uint32_t i = 0; i < scratch->view_count; i++) {
-		comp_scratch_single_images_get(&scratch->views[i].cssi, &scratch_state->views[i].index);
+		scratch_state->views[i].index = index;
 	}
 }
 
@@ -185,9 +185,9 @@ chl_scratch_state_discard_or_done(struct chl_scratch_state *scratch_state, struc
 	// Loop over all the of the images in the scratch view.
 	for (uint32_t i = 0; i < scratch->view_count; i++) {
 		if (scratch_state->views[i].used) {
-			comp_scratch_single_images_done(&scratch->views[i].cssi);
+			comp_scratch_single_images_publish(&scratch->views[i].cssi, scratch_state->views[i].index);
 		} else {
-			comp_scratch_single_images_discard(&scratch->views[i].cssi);
+			comp_scratch_single_images_clear_debug(&scratch->views[i].cssi);
 		}
 	}
 

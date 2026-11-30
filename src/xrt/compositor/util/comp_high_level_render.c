@@ -26,6 +26,7 @@ chl_frame_state_init(struct chl_frame_state *frame_state,
                      uint32_t view_count,
                      bool do_timewarp,
                      bool fast_path,
+                     uint32_t slot,
                      struct chl_scratch *scratch)
 {
 	assert(rr != NULL);
@@ -41,7 +42,7 @@ chl_frame_state_init(struct chl_frame_state *frame_state,
 	    fast_path,            // fast_path
 	    do_timewarp);         // do_timewarp
 
-	chl_scratch_state_init_and_get(&frame_state->scratch_state, scratch);
+	chl_scratch_state_init(&frame_state->scratch_state, scratch, slot);
 }
 
 void

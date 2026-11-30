@@ -58,11 +58,12 @@ static VkResult
 wait_target_images(struct comp_target_swapchain *cts)
 {
 	struct vk_bundle *vk = get_vk(cts);
-	if (cts->swapchain.acquire_pending) {
-		VkResult ret = vk->vkWaitForFences(vk->device, 1, &cts->swapchain.acquire_fence, VK_TRUE, UINT64_MAX);
-		VK_CHK_AND_RET(ret, "vkWaitForFences(final acquire)");
-	}
 	for (uint32_t i = 0; i < cts->base.image_count; i++) {
+		struct comp_wsi_acquire *acquire = &cts->swapchain.acquires[i];
+		if (acquire->pending) {
+			VkResult ret = vk->vkWaitForFences(vk->device, 1, &acquire->fence, VK_TRUE, UINT64_MAX);
+			VK_CHK_AND_RET(ret, "vkWaitForFences(final acquire)");
+		}
 		struct comp_target_image *image = &cts->base.images[i];
 		if (image->present_pending) {
 			VkResult ret = vk->vkWaitForFences(vk->device, 1, &image->present_fence, VK_TRUE, UINT64_MAX);
@@ -78,6 +79,8 @@ destroy_target_images(struct comp_target_swapchain *cts)
 	struct vk_bundle *vk = get_vk(cts);
 	for (uint32_t i = 0; i < cts->base.image_count; i++) {
 		struct comp_target_image *image = &cts->base.images[i];
+		vk->vkDestroyFence(vk->device, cts->swapchain.acquires[i].fence, NULL);
+		vk->vkDestroySemaphore(vk->device, cts->swapchain.acquires[i].semaphore, NULL);
 		vk->vkDestroyImageView(vk->device, image->view, NULL);
 		vk->vkDestroyFence(vk->device, image->present_fence, NULL);
 		vk->vkDestroySemaphore(vk->device, image->present_wait, NULL);
@@ -85,10 +88,8 @@ destroy_target_images(struct comp_target_swapchain *cts)
 	free(cts->base.images);
 	cts->base.images = NULL;
 	cts->base.image_count = 0;
-	vk->vkDestroyFence(vk->device, cts->swapchain.acquire_fence, NULL);
-	cts->swapchain.acquire_fence = VK_NULL_HANDLE;
-	cts->swapchain.acquire_pending = false;
-	vk->vkDestroySemaphore(vk->device, cts->base.semaphores.present_complete, NULL);
+	free(cts->swapchain.acquires);
+	cts->swapchain.acquires = NULL;
 	cts->base.semaphores = (struct comp_target_semaphores){0};
 }
 
@@ -106,14 +107,15 @@ create_image_views(struct comp_target_swapchain *cts)
 		free(images);
 		return VK_ERROR_OUT_OF_HOST_MEMORY;
 	}
+	cts->swapchain.acquires = U_TYPED_ARRAY_CALLOC(struct comp_wsi_acquire, image_count);
+	if (!cts->swapchain.acquires) {
+		free(cts->base.images);
+		cts->base.images = NULL;
+		free(images);
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
 	cts->base.image_count = image_count;
 	VkSemaphoreCreateInfo semaphore = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-	ret = vk->vkCreateSemaphore(vk->device, &semaphore, NULL, &cts->base.semaphores.present_complete);
-	if (ret != VK_SUCCESS) {
-		free(images);
-		return ret;
-	}
-	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.present_complete, "WSI acquire");
 	VkImageSubresourceRange subresource_range = {
 	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
 	    .baseMipLevel = 0,
@@ -141,6 +143,14 @@ create_image_views(struct comp_target_swapchain *cts)
 			break;
 		}
 		VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		ret = vk->vkCreateSemaphore(vk->device, &semaphore, NULL, &cts->swapchain.acquires[i].semaphore);
+		if (ret != VK_SUCCESS) {
+			break;
+		}
+		ret = vk->vkCreateFence(vk->device, &fence, NULL, &cts->swapchain.acquires[i].fence);
+		if (ret != VK_SUCCESS) {
+			break;
+		}
 		ret = vk->vkCreateFence(vk->device, &fence, NULL, &cts->base.images[i].present_fence);
 		if (ret != VK_SUCCESS) {
 			break;
@@ -757,7 +767,7 @@ comp_target_swapchain_has_images(struct comp_target *ct)
 }
 
 static VkResult
-comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t *out_index)
+comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t slot, uint32_t *out_index)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 	struct vk_bundle *vk = get_vk(cts);
@@ -768,22 +778,19 @@ comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t *out_i
 	}
 
 	// The acquire fence tracks WSI's use of the synchronization objects, including a prefetched final image.
-	if (!cts->swapchain.acquire_fence) {
-		VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-		VkResult ret = vk->vkCreateFence(vk->device, &info, NULL, &cts->swapchain.acquire_fence);
-		VK_CHK_AND_RET(ret, "vkCreateFence(acquire)");
-	} else if (cts->swapchain.acquire_pending) {
-		VkResult ret = vk->vkWaitForFences(vk->device, 1, &cts->swapchain.acquire_fence, VK_TRUE, UINT64_MAX);
+	struct comp_wsi_acquire *acquire = &cts->swapchain.acquires[slot];
+	if (acquire->pending) {
+		VkResult ret = vk->vkWaitForFences(vk->device, 1, &acquire->fence, VK_TRUE, UINT64_MAX);
 		VK_CHK_AND_RET(ret, "vkWaitForFences(acquire)");
-		ret = vk->vkResetFences(vk->device, 1, &cts->swapchain.acquire_fence);
+		ret = vk->vkResetFences(vk->device, 1, &acquire->fence);
 		VK_CHK_AND_RET(ret, "vkResetFences(acquire)");
-		cts->swapchain.acquire_pending = false;
+		acquire->pending = false;
 	}
-	VkFence acquire = cts->swapchain.acquire_fence;
 	VkResult ret = vk->vkAcquireNextImageKHR(vk->device, cts->swapchain.handle, UINT64_MAX,
-	                                         ct->semaphores.present_complete, acquire, out_index);
+	                                         acquire->semaphore, acquire->fence, out_index);
 	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
-		cts->swapchain.acquire_pending = true;
+		acquire->pending = true;
+		ct->semaphores.present_complete = acquire->semaphore;
 		ct->semaphores.render_complete = ct->images[*out_index].present_wait;
 	}
 	return ret;

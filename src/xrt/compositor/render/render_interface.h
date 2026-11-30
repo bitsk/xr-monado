@@ -332,13 +332,27 @@ render_sub_alloc_ubo_alloc_and_write(struct vk_bundle *vk,
  *
  */
 
-/*!
- * Holds all pools and static resources for rendering.
- */
+//! GPU objects written by one outstanding frame.
+struct render_frame_resources
+{
+	VkCommandPool cmd_pool;
+	VkCommandBuffer cmd;
+	VkQueryPool query_pool;
+	VkDescriptorPool descriptor_pool;
+	struct render_buffer gfx_ubo;
+	struct render_buffer layer_ubos[RENDER_MAX_LAYER_RUNS_SIZE];
+	struct render_buffer distortion_ubo;
+	struct render_buffer clear_ubo;
+};
+
+//! Immutable render objects shared by all frame slots.
 struct render_resources
 {
 	//! The count of views that we are rendering to.
 	uint32_t view_count;
+
+	//! The current recording or retirement slot, owned by the compositor thread.
+	struct render_frame_resources *frame;
 
 	//! Vulkan resources.
 	struct vk_bundle *vk;
@@ -350,7 +364,6 @@ struct render_resources
 	//! All shaders loaded.
 	struct render_shaders *shaders;
 
-
 	/*
 	 * Shared pools and caches.
 	 */
@@ -361,17 +374,9 @@ struct render_resources
 	//! Shared for all rendering.
 	VkPipelineCache pipeline_cache;
 
-	VkCommandPool cmd_pool;
-
-	VkQueryPool query_pool;
-
-
 	/*
 	 * Static
 	 */
-
-	//! Command buffer for recording everything.
-	VkCommandBuffer cmd;
 
 	struct
 	{
@@ -390,17 +395,6 @@ struct render_resources
 
 	struct
 	{
-		//! Pool for shaders that uses one ubo and sampler.
-		VkDescriptorPool ubo_and_src_descriptor_pool;
-
-		/*!
-		 * Shared UBO buffer that we sub-allocate out of, this is to
-		 * have fewer buffers that the kernel needs to validate on
-		 * command submission time.
-		 *
-		 * https://registry.khronos.org/vulkan/site/guide/latest/memory_allocation.html
-		 */
-		struct render_buffer shared_ubo;
 
 		struct
 		{
@@ -458,8 +452,6 @@ struct render_resources
 
 	struct
 	{
-		//! Descriptor pool for compute work.
-		VkDescriptorPool descriptor_pool;
 
 		//! The source projection view binding point.
 		uint32_t src_binding;
@@ -490,8 +482,6 @@ struct render_resources
 			//! Size of combined image sampler array
 			uint32_t image_array_size;
 
-			//! Target info.
-			struct render_buffer ubos[RENDER_MAX_LAYER_RUNS_SIZE];
 		} layer;
 
 		struct
@@ -508,8 +498,6 @@ struct render_resources
 			//! Doesn't depend on target so is static.
 			VkPipeline timewarp_pipeline;
 
-			//! Target info.
-			struct render_buffer ubo;
 		} distortion;
 
 		struct
@@ -517,10 +505,6 @@ struct render_resources
 			//! Doesn't depend on target so is static.
 			VkPipeline pipeline;
 
-			//! Target info.
-			struct render_buffer ubo;
-
-			//! @todo other resources
 		} clear;
 	} compute;
 
@@ -561,6 +545,12 @@ render_resources_init(struct render_resources *r,
  *
  * @public @memberof render_resources
  */
+VkResult
+render_frame_resources_init(struct render_resources *r, struct render_frame_resources *frame, bool compute);
+
+void
+render_frame_resources_fini(struct render_resources *r, struct render_frame_resources *frame);
+
 void
 render_resources_fini(struct render_resources *r);
 
@@ -873,7 +863,7 @@ render_gfx_end(struct render_gfx *render);
  *
  * @public @memberof render_gfx
  */
-void
+VkResult
 render_gfx_fini(struct render_gfx *render);
 
 
@@ -1361,7 +1351,7 @@ render_compute_init(struct render_compute *render, struct render_resources *r);
  *
  * @public @memberof render_compute
  */
-void
+VkResult
 render_compute_fini(struct render_compute *render);
 
 /*!

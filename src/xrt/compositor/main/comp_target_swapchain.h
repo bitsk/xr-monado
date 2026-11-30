@@ -66,8 +66,12 @@ struct comp_target_swapchain
 	struct
 	{
 		VkSwapchainKHR handle;
-		VkFence acquire_fence;
-		bool acquire_pending;
+		// Acquire synchronization is indexed by the submitting renderer's fence slot.
+		struct comp_wsi_acquire {
+			VkSemaphore semaphore;
+			VkFence fence;
+			bool pending;
+		} *acquires;
 	} swapchain;
 
 	struct

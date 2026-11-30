@@ -212,6 +212,9 @@ comp_scratch_single_images_get_storage_view(struct comp_scratch_single_images *c
 void
 comp_scratch_single_images_done(struct comp_scratch_single_images *cssi);
 
+void
+comp_scratch_single_images_publish(struct comp_scratch_single_images *cssi, uint32_t index);
+
 /*!
  * Discard a @p get call, this clears the image debug part causing no image to
  * be shown in the debug UI.

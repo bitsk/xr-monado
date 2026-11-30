@@ -68,6 +68,7 @@ chl_frame_state_init(struct chl_frame_state *frame_state,
                      uint32_t view_count,
                      bool do_timewarp,
                      bool fast_path,
+                     uint32_t slot,
                      struct chl_scratch *scratch);
 
 /*!
@@ -118,7 +119,7 @@ chl_frame_state_gfx_set_target(struct chl_frame_state *frame_state,
  *
  * @memberof chl_frame_state
  */
-static inline void
+static inline bool
 chl_frame_state_gfx_default_pipeline(struct chl_frame_state *frame_state,
                                      struct render_gfx *render,
                                      const struct comp_layer *layers,
@@ -144,7 +145,9 @@ chl_frame_state_gfx_default_pipeline(struct chl_frame_state *frame_state,
 	    vertex_rots);               //
 
 	// Start the compute pipeline.
-	render_gfx_begin(render);
+	if (!render_gfx_begin(render)) {
+		return false;
+	}
 
 	// Build the command buffer.
 	comp_render_gfx_dispatch( //
@@ -154,7 +157,7 @@ chl_frame_state_gfx_default_pipeline(struct chl_frame_state *frame_state,
 	    &frame_state->data);  //
 
 	// Make the command buffer submittable.
-	render_gfx_end(render);
+	return render_gfx_end(render);
 }
 
 
@@ -196,7 +199,7 @@ chl_frame_state_cs_set_target(struct chl_frame_state *frame_state,
  *
  * @memberof chl_frame_state
  */
-static inline void
+static inline bool
 chl_frame_state_cs_default_pipeline(struct chl_frame_state *frame_state,
                                     struct render_compute *render,
                                     const struct comp_layer *layers,
@@ -224,7 +227,9 @@ chl_frame_state_cs_default_pipeline(struct chl_frame_state *frame_state,
 	    target_viewport_datas);    //
 
 	// Start the compute pipeline.
-	render_compute_begin(render);
+	if (!render_compute_begin(render)) {
+		return false;
+	}
 
 	// Build the command buffer.
 	comp_render_cs_dispatch( //
@@ -234,7 +239,7 @@ chl_frame_state_cs_default_pipeline(struct chl_frame_state *frame_state,
 	    &frame_state->data); //
 
 	// Make the command buffer submittable.
-	render_compute_end(render);
+	return render_compute_end(render);
 }
 
 #ifdef __cplusplus

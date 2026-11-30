@@ -55,8 +55,6 @@
 
 DEBUG_GET_ONCE_BOOL_OPTION(a081_frame_timing, "XRT_A081_COMPOSITOR_TIMING", false)
 
-DEBUG_GET_ONCE_LOG_OPTION(comp_frame_lag_level, "XRT_COMP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_WARN)
-#define LOG_FRAME_LAG(...) U_LOG_IFL(debug_get_log_option_comp_frame_lag_level(), u_log_get_global_level(), __VA_ARGS__)
 
 /*
  *
@@ -114,6 +112,23 @@ enum comp_target_fov_source
 	COMP_TARGET_FOV_SOURCE_DEVICE_VIEWS,
 };
 
+enum render_slot_state { SLOT_FREE, SLOT_SUBMITTED, SLOT_COMPLETE };
+
+struct render_slot
+{
+	struct render_frame_resources resources;
+	struct comp_layer_image_refs inputs;
+	struct chl_frame_state frame_state;
+	struct render_compute compute;
+	struct render_gfx gfx;
+	VkFence fence;
+	enum render_slot_state state;
+	VkResult result;
+	int64_t frame_id, submit_ns, complete_ns;
+	uint64_t start_ns, acquired_ns, dispatched_ns, presented_ns, end_ns, reuse_wait_ns;
+	uint32_t depth;
+};
+
 /*!
  * Holds associated vulkan objects and state to render with a distortion.
  *
@@ -140,8 +155,12 @@ struct comp_renderer
 	int32_t acquired_buffer;
 	bool acquired_suboptimal;
 
-	//! Which buffer was last submitted and has a fence pending.
-	int32_t fenced_buffer;
+	struct os_thread_helper completion;
+	struct render_slot *slots;
+	uint32_t slot_count;
+	uint32_t next_slot;
+	uint32_t oldest_slot;
+	uint32_t outstanding;
 
 	/*!
 	 * The render pass used to render to the target, it depends on the
@@ -155,11 +174,6 @@ struct comp_renderer
 	 * needed to render to that target and its views.
 	 */
 	struct render_gfx_target_resources *rtr_array;
-
-	/*!
-	 * Array of fences equal in size to the number of comp_target images.
-	 */
-	VkFence *fences;
 
 	/*!
 	 * The number of renderings/fences we've created: set from comp_target when we use that data.
@@ -405,17 +419,128 @@ renderer_build_rendering_target_resources(struct comp_renderer *r,
 	    extent);                      //
 }
 
+static void *
+wait_submissions(void *ptr)
+{
+	struct comp_renderer *r = ptr;
+	struct vk_bundle *vk = &r->c->base.vk;
+	uint32_t next = 0;
+	os_thread_helper_lock(&r->completion);
+	while (os_thread_helper_is_running_locked(&r->completion)) {
+		struct render_slot *slot = &r->slots[next];
+		if (slot->state != SLOT_SUBMITTED) {
+			os_thread_helper_wait_locked(&r->completion);
+			continue;
+		}
+		os_thread_helper_unlock(&r->completion);
+		VkResult ret = vk->vkWaitForFences(vk->device, 1, &slot->fence, VK_TRUE, UINT64_MAX);
+		int64_t done_ns = os_monotonic_get_ns();
+		if (ret == VK_SUCCESS) {
+			comp_target_gpu_complete(r->c->target, slot->frame_id, slot->submit_ns, done_ns);
+		} else if (ret != VK_ERROR_DEVICE_LOST) {
+			COMP_ERROR(r->c, "Cannot return pending render images: %s", vk_result_string(ret));
+			abort();
+		}
+		if (comp_layer_image_refs_release(&slot->inputs) != XRT_SUCCESS) {
+			COMP_ERROR(r->c, "Cannot release frame %" PRIi64 " input images", slot->frame_id);
+			ret = VK_ERROR_UNKNOWN;
+		}
+		os_thread_helper_lock(&r->completion);
+		slot->complete_ns = done_ns;
+		slot->result = ret;
+		slot->state = SLOT_COMPLETE;
+		next = (next + 1) % r->slot_count;
+		os_thread_helper_signal_locked(&r->completion);
+	}
+	os_thread_helper_unlock(&r->completion);
+	return NULL;
+}
+
+static VkResult
+retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
+{
+	struct comp_compositor *c = r->c;
+	struct vk_bundle *vk = &c->base.vk;
+	c->nr.frame = &slot->resources;
+	VkResult ret = slot->result;
+	bool timing = debug_get_bool_option_a081_frame_timing();
+	uint64_t start = 0, end = 0, gpu_ns = 0;
+	bool valid = false;
+	if (ret == VK_SUCCESS) {
+		if (render_resources_get_timestamps(&c->nr, &start, &end)) {
+			comp_target_info_gpu(c->target, slot->frame_id, start, end, slot->complete_ns);
+			valid = end >= start;
+			if (valid) {
+				gpu_ns = end - start;
+			}
+		} else if (timing && vk->features.timestamp_valid_bits) {
+			valid = render_resources_get_duration(&c->nr, &gpu_ns);
+		}
+		if (slot->compute.profile_passes) {
+			ret = render_compute_log_passes(&slot->compute, slot->frame_id);
+		}
+		if (timing) {
+			fprintf(stderr, "A081_COMP_SLOT frame=%" PRIi64 " slot=%u slots=%u outstanding=%u submit_ns=%" PRIi64
+			        " complete_ns=%" PRIi64 " reuse_wait_ns=%" PRIu64 "\n",
+			        slot->frame_id, index, r->slot_count, slot->depth, slot->submit_ns, slot->complete_ns, slot->reuse_wait_ns);
+			fprintf(stderr, "A081_COMP_TIMING frame=%" PRIi64 " mono_start_ns=%" PRIu64
+			        " acquire_update_ns=%" PRIu64 " dispatch_ns=%" PRIu64 " present_call_ns=%" PRIu64
+			        " frame_fence_ns=%" PRIu64 " finish_query_ns=%" PRIu64 " wait_present_ns=0 total_ns=%" PRIu64
+			        " gpu_duration_valid=%u gpu_duration_ns=%" PRIu64 " compute=%u calibrated=%u present_wait_supported=%u\n",
+			        slot->frame_id, slot->start_ns, slot->acquired_ns - slot->start_ns - slot->reuse_wait_ns,
+			        slot->dispatched_ns - slot->acquired_ns, slot->presented_ns - slot->dispatched_ns,
+			        slot->reuse_wait_ns, slot->end_ns - slot->presented_ns, slot->end_ns - slot->start_ns,
+			        (unsigned)valid, gpu_ns, (unsigned)r->settings->use_compute,
+			        (unsigned)vk->has_EXT_calibrated_timestamps, (unsigned)c->target->wait_for_present_supported);
+		}
+	}
+	chl_frame_state_fini(&slot->frame_state);
+	VkResult reset = r->settings->use_compute ? render_compute_fini(&slot->compute) : render_gfx_fini(&slot->gfx);
+	if (ret == VK_SUCCESS) ret = reset;
+	os_thread_helper_lock(&r->completion);
+	slot->state = SLOT_FREE;
+	os_thread_helper_unlock(&r->completion);
+	r->oldest_slot = (index + 1) % r->slot_count;
+	r->outstanding--;
+	c->nr.frame = NULL;
+	return ret;
+}
+
+static VkResult
+retire_frames(struct comp_renderer *r, bool drain, uint64_t *wait_ns)
+{
+	VkResult first_error = VK_SUCCESS;
+	while (r->outstanding) {
+		struct render_slot *slot = &r->slots[r->oldest_slot];
+		os_thread_helper_lock(&r->completion);
+		if (slot->state != SLOT_COMPLETE && !drain && r->outstanding < r->slot_count) {
+			os_thread_helper_unlock(&r->completion);
+			break;
+		}
+		if (slot->state != SLOT_COMPLETE) {
+			uint64_t start_ns = os_monotonic_get_ns();
+			while (slot->state != SLOT_COMPLETE) {
+				os_thread_helper_wait_locked(&r->completion);
+			}
+			if (wait_ns) *wait_ns += os_monotonic_get_ns() - start_ns;
+		}
+		os_thread_helper_unlock(&r->completion);
+		VkResult ret = retire_slot(r, slot, r->oldest_slot);
+		if (ret != VK_SUCCESS && first_error == VK_SUCCESS) first_error = ret;
+	}
+	return first_error;
+}
+
 /*!
  * @pre comp_target_has_images(r->c->target)
  * Update r->buffer_count before calling.
  */
-static void
+static VkResult
 renderer_create_renderings_and_fences(struct comp_renderer *r)
 {
-	assert(r->fences == NULL);
+	assert(r->slots == NULL);
 	if (r->buffer_count == 0) {
-		COMP_ERROR(r->c, "Requested 0 command buffers.");
-		return;
+		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
 	COMP_DEBUG(r->c, "Allocating %d Command Buffers.", r->buffer_count);
@@ -425,6 +550,7 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 	bool use_compute = r->settings->use_compute;
 	if (!use_compute) {
 		r->rtr_array = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
+		if (!r->rtr_array) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
 		render_gfx_render_pass_init(     //
 		    &r->target_render_pass,      // rgrp
@@ -438,33 +564,31 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		}
 	}
 
-	r->fences = U_TYPED_ARRAY_CALLOC(VkFence, r->buffer_count);
-
-	for (uint32_t i = 0; i < r->buffer_count; i++) {
-		VkFenceCreateInfo fence_info = {
-		    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-		    .flags = VK_FENCE_CREATE_SIGNALED_BIT,
-		};
-
-		VkResult ret = vk->vkCreateFence( //
-		    vk->device,                   //
-		    &fence_info,                  //
-		    NULL,                         //
-		    &r->fences[i]);               //
-		if (ret != VK_SUCCESS) {
-			COMP_ERROR(r->c, "vkCreateFence: %s", vk_result_string(ret));
-		}
-
-		char buf[] = "Comp Renderer X_XXXX_XXXX";
-		snprintf(buf, ARRAY_SIZE(buf), "Comp Renderer %u", i);
-		VK_NAME_FENCE(vk, r->fences[i], buf);
+	// Scratch has one image per view and slot. A larger WSI chain can still expose all of its images.
+	r->slot_count = MIN(r->buffer_count, COMP_SCRATCH_NUM_IMAGES);
+	r->slots = U_TYPED_ARRAY_CALLOC(struct render_slot, r->slot_count);
+	if (!r->slots) return VK_ERROR_OUT_OF_HOST_MEMORY;
+	for (uint32_t i = 0; i < r->slot_count; i++) {
+		struct render_slot *slot = &r->slots[i];
+		VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		VkResult ret = vk->vkCreateFence(vk->device, &info, NULL, &slot->fence);
+		VK_CHK_AND_RET(ret, "vkCreateFence");
+		ret = render_frame_resources_init(&r->c->nr, &slot->resources, use_compute);
+		VK_CHK_AND_RET(ret, "render_frame_resources_init");
 	}
+	if (os_thread_helper_init(&r->completion) != 0 ||
+	    os_thread_helper_start(&r->completion, wait_submissions, r) != 0) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	return VK_SUCCESS;
 }
 
-static void
+static VkResult
 renderer_close_renderings_and_fences(struct comp_renderer *r)
 {
 	struct vk_bundle *vk = &r->c->base.vk;
+	VkResult result = retire_frames(r, true, NULL);
+	if (r->completion.initialized) os_thread_helper_destroy(&r->completion);
 	// Renderings
 	if (r->buffer_count > 0 && r->rtr_array != NULL) {
 		for (uint32_t i = 0; i < r->buffer_count; i++) {
@@ -478,19 +602,17 @@ renderer_close_renderings_and_fences(struct comp_renderer *r)
 		r->rtr_array = NULL;
 	}
 
-	// Fences
-	if (r->buffer_count > 0 && r->fences != NULL) {
-		for (uint32_t i = 0; i < r->buffer_count; i++) {
-			vk->vkDestroyFence(vk->device, r->fences[i], NULL);
-			r->fences[i] = VK_NULL_HANDLE;
-		}
-		free(r->fences);
-		r->fences = NULL;
+	for (uint32_t i = 0; r->slots && i < r->slot_count; i++) {
+		render_frame_resources_fini(&r->c->nr, &r->slots[i].resources);
+		vk->vkDestroyFence(vk->device, r->slots[i].fence, NULL);
 	}
-
+	free(r->slots);
+	r->slots = NULL;
+	r->slot_count = 0;
+	r->next_slot = r->oldest_slot = 0;
 	r->buffer_count = 0;
 	r->acquired_buffer = -1;
-	r->fenced_buffer = -1;
+	return result;
 }
 
 /*!
@@ -523,10 +645,9 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 
 	COMP_DEBUG(c, "Creating images and renderings (force_recreate: %s).", force_recreate ? "true" : "false");
 
-	assert(r->fenced_buffer < 0);
 
 	// Make we sure we destroy all dependent things before creating new images.
-	renderer_close_renderings_and_fences(r);
+	if (renderer_close_renderings_and_fences(r) != VK_SUCCESS) return false;
 
 	VkImageUsageFlags image_usage = 0;
 	if (r->settings->use_compute) {
@@ -573,7 +694,12 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 
 	r->buffer_count = r->c->target->image_count;
 
-	renderer_create_renderings_and_fences(r);
+	ret = renderer_create_renderings_and_fences(r);
+	if (ret != VK_SUCCESS) {
+		COMP_ERROR(c, "Cannot create compositor frame slots: %s", vk_result_string(ret));
+		renderer_close_renderings_and_fences(r);
+		return false;
+	}
 
 	assert(r->buffer_count != 0);
 
@@ -590,7 +716,6 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	r->settings = &c->settings;
 
 	r->acquired_buffer = -1;
-	r->fenced_buffer = -1;
 	r->rtr_array = NULL;
 
 	// Setup the scratch images.
@@ -621,27 +746,6 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	}
 }
 
-static VkResult
-renderer_wait_for_last_fence(struct comp_renderer *r)
-{
-	COMP_TRACE_MARKER();
-
-	if (r->fenced_buffer < 0) {
-		return VK_SUCCESS;
-	}
-
-	struct vk_bundle *vk = &r->c->base.vk;
-	VkResult ret;
-
-	ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, UINT64_MAX);
-	if (ret != VK_SUCCESS) {
-		return ret;
-	}
-
-	r->fenced_buffer = -1;
-	return VK_SUCCESS;
-}
-
 static XRT_CHECK_RESULT VkResult
 renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineStageFlags pipeline_stage_flag)
 {
@@ -651,13 +755,13 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	int64_t frame_id = r->c->frame.rendering.id;
 	VkResult ret;
 
+	struct render_slot *slot = &r->slots[r->next_slot];
 	assert(frame_id >= 0);
 
 
-	assert(r->fenced_buffer < 0);
 
 	assert(r->acquired_buffer >= 0);
-	ret = vk->vkResetFences(vk->device, 1, &r->fences[r->acquired_buffer]);
+	ret = vk->vkResetFences(vk->device, 1, &slot->fence);
 	VK_CHK_AND_RET(ret, "vkResetFences");
 
 
@@ -686,33 +790,46 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	    NULL);                      //
 
 	// Everything prepared, now we are submitting.
-	comp_target_mark_submit_begin(ct, frame_id, os_monotonic_get_ns());
-
-	/*
-	 * The renderer command buffer pool is only accessed from one thread,
-	 * this satisfies the `_locked` requirement of the function. This lets
-	 * us avoid taking a lot of locks. The queue lock will be taken by
-	 * @ref vk_cmd_submit_locked tho.
-	 */
-	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &builder.submit_info, r->fences[r->acquired_buffer]);
+	if (comp_layer_image_refs_hold(&slot->inputs, &r->c->base.layer_accum) != XRT_SUCCESS) {
+		return VK_ERROR_UNKNOWN;
+	}
+	slot->frame_id = frame_id;
+	vk_queue_lock(vk->main_queue);
+	slot->submit_ns = os_monotonic_get_ns();
+	ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &builder.submit_info, slot->fence);
+	vk_queue_unlock(vk->main_queue);
+	comp_target_mark_submit_begin(ct, frame_id, slot->submit_ns);
 
 	// We have now completed the submit, even if we failed.
 	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
 
 	// Check after marking as submit complete.
-	VK_CHK_AND_RET(ret, "vk_cmd_submit_locked");
-
-	// This buffer now have a pending fence.
-	r->fenced_buffer = r->acquired_buffer;
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkQueueSubmit: %s", vk_result_string(ret));
+		if (comp_layer_image_refs_release(&slot->inputs) != XRT_SUCCESS) {
+			COMP_ERROR(r->c, "Failed to release images after failed submit");
+		}
+		return ret;
+	}
+	os_thread_helper_lock(&r->completion);
+	r->outstanding++;
+	slot->depth = 1;
+	for (uint32_t i = 0; i < r->slot_count; i++) {
+		if (r->slots[i].state == SLOT_SUBMITTED) slot->depth++;
+	}
+	slot->state = SLOT_SUBMITTED;
+	os_thread_helper_signal_locked(&r->completion);
+	os_thread_helper_unlock(&r->completion);
 
 	return ret;
 }
 
 static VkResult
-renderer_acquire_swapchain_image(struct comp_renderer *r)
+renderer_acquire_swapchain_image(struct comp_renderer *r, uint64_t *wait_ns)
 {
 	COMP_TRACE_MARKER();
 
+	struct vk_bundle *vk = &r->c->base.vk;
 	uint32_t buffer_index = 0;
 	VkResult ret;
 
@@ -721,12 +838,14 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 	if (!renderer_ensure_images_and_renderings(r, false)) {
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
-	ret = comp_target_acquire(r->c->target, &buffer_index);
+	ret = retire_frames(r, false, wait_ns);
+	VK_CHK_AND_RET(ret, "retire_frames");
+	ret = comp_target_acquire(r->c->target, r->next_slot, &buffer_index);
 	if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
 		if (!renderer_ensure_images_and_renderings(r, true)) {
 			return VK_ERROR_INITIALIZATION_FAILED;
 		}
-		ret = comp_target_acquire(r->c->target, &buffer_index);
+		ret = comp_target_acquire(r->c->target, r->next_slot, &buffer_index);
 	}
 	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
 		return ret;
@@ -742,8 +861,7 @@ renderer_resize(struct comp_renderer *r)
 	if (!comp_target_check_ready(r->c->target)) {
 		// Can't create images right now.
 		// Just close any existing renderings.
-		renderer_close_renderings_and_fences(r);
-		return VK_SUCCESS;
+		return renderer_close_renderings_and_fences(r);
 	}
 	// Force recreate.
 	return renderer_ensure_images_and_renderings(r, true) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
@@ -771,69 +889,14 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
 	return ret;
 }
 
-static VkResult
-renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time_ns)
-{
-	struct comp_compositor *c = r->c;
-	struct vk_bundle *vk = &c->base.vk;
-
-	if (!comp_target_check_ready(c->target)) {
-		return VK_SUCCESS;
-	}
-
-	// For estimating frame misses.
-	uint64_t before_ns = os_monotonic_get_ns();
-
-	if (c->target->wait_for_present_supported) {
-		// reasonable timeout
-		time_duration_ns timeout_ns = c->frame_interval_ns * 2.5f;
-
-		// @note we don't actually care about the return value, just swallow errors, anything *critical* that
-		// may be returned will be handled quite soon by later calls
-		VkResult result = comp_target_wait_for_present(c->target, timeout_ns);
-		(void)result;
-
-		assert(result != VK_ERROR_EXTENSION_NOT_PRESENT);
-	} else {
-		/*
-		 * For direct mode this makes us wait until the last frame has been
-		 * actually shown to the user, this avoids us missing that we have
-		 * missed a frame and miss-predicting the next frame.
-		 *
-		 * Not all drivers follow this behaviour, so KHR_present_wait
-		 * should be preferred in all circumstances.
-		 *
-		 * Only do this if we are ready.
-		 */
-
-		// Do the acquire
-		VkResult ret = renderer_acquire_swapchain_image(r);
-		VK_CHK_AND_RET(ret, "comp_target_acquire");
-	}
-
-	// How long did it take?
-	uint64_t after_ns = os_monotonic_get_ns();
-
-	/*
-	 * Make sure we at least waited 1ms before warning. Then check
-	 * if we are more then 1ms behind when we wanted to present.
-	 */
-	if (before_ns + U_TIME_1MS_IN_NS < after_ns && //
-	    desired_present_time_ns + U_TIME_1MS_IN_NS < after_ns) {
-		uint64_t diff_ns = after_ns - desired_present_time_ns;
-		double diff_ms_f = time_ns_to_ms_f(diff_ns);
-		LOG_FRAME_LAG("Compositor probably missed frame by %.2fms", diff_ms_f);
-	}
-	return VK_SUCCESS;
-}
-
 static void
 renderer_fini(struct comp_renderer *r)
 {
 	struct vk_bundle *vk = &r->c->base.vk;
 
 	// Command buffers
-	renderer_close_renderings_and_fences(r);
+	VkResult ret = renderer_close_renderings_and_fences(r);
+	VK_CHK_ONLY_PRINT(ret, "renderer_close_renderings_and_fences");
 
 	// Do before layer render just in case it holds any references.
 	comp_mirror_fini(&r->mirror_to_debug_gui, vk);
@@ -894,7 +957,7 @@ dispatch_graphics(struct comp_renderer *r,
 	    render->r->view_count);    //
 
 	// Does everything.
-	chl_frame_state_gfx_default_pipeline( //
+	bool recorded = chl_frame_state_gfx_default_pipeline( //
 	    frame_state,                      //
 	    render,                           //
 	    layers,                           //
@@ -906,8 +969,12 @@ dispatch_graphics(struct comp_renderer *r,
 	    viewport_datas,                   //
 	    vertex_rots);                     //
 
+	if (!recorded) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
 	// Everything is ready, submit to the queue.
-	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	ret = renderer_submit_queue(r, render->r->frame->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 
 	return ret;
@@ -962,7 +1029,7 @@ dispatch_compute(struct comp_renderer *r,
 	calc_viewport_data(r, target_viewport_datas, render->r->view_count);
 
 	// Does everything.
-	chl_frame_state_cs_default_pipeline( //
+	bool recorded = chl_frame_state_cs_default_pipeline( //
 	    frame_state,                     //
 	    render,                          //
 	    layers,                          //
@@ -975,8 +1042,12 @@ dispatch_compute(struct comp_renderer *r,
 	    target_storage_view,             //
 	    target_viewport_datas);          //
 
+	if (!recorded) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
 	// Everything is ready, submit to the queue.
-	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	ret = renderer_submit_queue(r, render->r->frame->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 
 	return ret;
@@ -1000,10 +1071,8 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	// Opt-in observation only: do not change submission, waits or pacing.
 	const bool timing = debug_get_bool_option_a081_frame_timing();
-	uint64_t phases[7] = {0};
-	uint64_t measured_gpu_ns = 0;
-	bool measured_gpu_valid = false;
-	if (timing) phases[0] = os_monotonic_get_ns();
+	uint64_t start_ns = timing ? os_monotonic_get_ns() : 0;
+	uint64_t wait_ns = 0;
 
 	// Check that we don't have any bad data.
 	assert(!comp_frame_is_invalid_locked(&c->frame.waited));
@@ -1032,13 +1101,20 @@ comp_renderer_draw(struct comp_renderer *r)
 	comp_target_update_timings(ct);
 
 	if (r->acquired_buffer < 0) {
-		VkResult ret = renderer_acquire_swapchain_image(r);
-		VK_CHK_WITH_RET(ret, "comp_target_acquire", XRT_ERROR_VULKAN);
+		VkResult ret = renderer_acquire_swapchain_image(r, &wait_ns);
+		if (ret != VK_SUCCESS) {
+			VK_ERROR(vk, "comp_target_acquire: %s", vk_result_string(ret));
+			goto frame_failed;
+		}
 	}
 
 	comp_target_update_timings(ct);
 
-	if (timing) phases[1] = os_monotonic_get_ns();
+	struct render_slot *slot = &r->slots[r->next_slot];
+	c->nr.frame = &slot->resources;
+	slot->reuse_wait_ns = wait_ns;
+	slot->start_ns = start_ns;
+	if (timing) slot->acquired_ns = os_monotonic_get_ns();
 
 	// Hardcoded for now.
 	const uint32_t view_count = c->nr.view_count;
@@ -1051,38 +1127,38 @@ comp_renderer_draw(struct comp_renderer *r)
 	assert(!fast_path || c->base.layer_accum.layer_count >= 1);
 
 	// For scratch image debugging.
-	struct chl_frame_state frame_state;
+	struct chl_frame_state *frame_state = &slot->frame_state;
 	chl_frame_state_init( //
-	    &frame_state,     //
+	    frame_state,     //
 	    &c->nr,           //
 	    view_count,       //
 	    do_timewarp,      //
 	    fast_path,        //
+	    r->next_slot,
 	    &c->scratch);     //
 
 	bool use_compute = r->settings->use_compute;
-	struct render_gfx render_g = {0};
-	struct render_compute render_c = {0};
+	struct render_gfx *render_g = &slot->gfx;
+	struct render_compute *render_c = &slot->compute;
 
 	VkResult res = VK_SUCCESS;
 	if (use_compute) {
-		render_compute_init(&render_c, &c->nr);
-		render_c.profile_passes = timing && c->base.vk.features.timestamp_valid_bits > 0;
-		res = dispatch_compute(r, &render_c, &frame_state, fov_source);
+		render_c->pass_count = 0;
+		if (!render_compute_init(render_c, &c->nr)) goto frame_failed;
+		render_c->profile_passes = timing && c->base.vk.features.timestamp_valid_bits > 0;
+		res = dispatch_compute(r, render_c, frame_state, fov_source);
 	} else {
-		render_gfx_init(&render_g, &c->nr);
-		res = dispatch_graphics(r, &render_g, &frame_state, fov_source);
+		if (!render_gfx_init(render_g, &c->nr)) goto frame_failed;
+		res = dispatch_graphics(r, render_g, frame_state, fov_source);
 	}
-	if (res != VK_SUCCESS) {
-		return XRT_ERROR_VULKAN;
-	}
-	if (timing) phases[2] = os_monotonic_get_ns();
+	if (res != VK_SUCCESS) goto frame_failed;
+	if (timing) slot->dispatched_ns = os_monotonic_get_ns();
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	if (c->peek) {
 		switch (comp_window_peek_get_eye(c->peek)) {
 		case COMP_WINDOW_PEEK_EYE_LEFT: {
-			uint32_t scratch_index = frame_state.scratch_state.views[0].index;
+			uint32_t scratch_index = frame_state->scratch_state.views[0].index;
 			struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
 
 			res = comp_window_peek_blit(                 //
@@ -1092,7 +1168,7 @@ comp_renderer_draw(struct comp_renderer *r)
 			    view->info.height);                //
 		} break;
 		case COMP_WINDOW_PEEK_EYE_RIGHT: {
-			uint32_t scratch_index = frame_state.scratch_state.views[1].index;
+			uint32_t scratch_index = frame_state->scratch_state.views[1].index;
 			struct comp_scratch_single_images *view = &c->scratch.views[1].cssi;
 
 			res = comp_window_peek_blit(                 //
@@ -1112,11 +1188,10 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	VkResult present = renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
 	                                                    c->frame.rendering.present_slop_ns);
-	if (timing) phases[3] = os_monotonic_get_ns();
+	if (timing) slot->presented_ns = os_monotonic_get_ns();
 
 	// Save for timestamps below.
 	uint64_t frame_id = c->frame.rendering.id;
-	uint64_t desired_present_time_ns = c->frame.rendering.desired_present_time_ns;
 	uint64_t predicted_display_time_ns = c->frame.rendering.predicted_display_time_ns;
 
 	// Clear the rendered frame.
@@ -1126,7 +1201,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	comp_mirror_fixup_ui_state(&r->mirror_to_debug_gui, c);
 	if (xret == XRT_SUCCESS && comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, predicted_display_time_ns)) {
 
-		uint32_t scratch_index = frame_state.scratch_state.views[0].index;
+		uint32_t scratch_index = frame_state->scratch_state.views[0].index;
 		struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
 		struct render_scratch_color_image *rsci = &view->images[scratch_index];
 		VkExtent2D extent = {view->info.width, view->info.width};
@@ -1149,88 +1224,25 @@ comp_renderer_draw(struct comp_renderer *r)
 		    rect);                     //
 	}
 
-	// The one shared render command buffer, descriptor pools and timestamp queries
-	// are reusable once this submission completes. Debug blits wait for their own work.
-	res = renderer_wait_for_last_fence(r);
-	VK_CHK_WITH_RET(res, "vkWaitForFences(frame)", XRT_ERROR_VULKAN);
-	if (timing) phases[4] = os_monotonic_get_ns();
-	if (render_c.profile_passes) {
-		res = render_compute_log_passes(&render_c, frame_id);
-		VK_CHK_WITH_RET(res, "render_compute_log_passes", XRT_ERROR_VULKAN);
-	}
-
-	/*
-	 * Free any resources and finalize the scratch images,
-	 * which sends them send to debug UI if it is active.
-	 */
-	chl_frame_state_fini(&frame_state);
-
-	// Check timestamps.
-	if (xret == XRT_SUCCESS) {
-		/*
-		 * Get timestamps of GPU work (if available).
-		 */
-
-		uint64_t gpu_start_ns, gpu_end_ns;
-		if (render_resources_get_timestamps(&c->nr, &gpu_start_ns, &gpu_end_ns)) {
-			uint64_t now_ns = os_monotonic_get_ns();
-			comp_target_info_gpu(ct, frame_id, gpu_start_ns, gpu_end_ns, now_ns);
-			if (timing && gpu_end_ns >= gpu_start_ns) {
-				measured_gpu_ns = gpu_end_ns - gpu_start_ns;
-				measured_gpu_valid = true;
-			}
-		}
-		// A duration needs no GPU-to-host clock mapping. Use only the existing
-		// two queries after the existing queue-idle wait; never invent an epoch.
-		if (timing && !measured_gpu_valid && c->base.vk.features.timestamp_valid_bits > 0) {
-			measured_gpu_valid = render_resources_get_duration(&c->nr, &measured_gpu_ns);
-			if (measured_gpu_valid && measured_gpu_ns > os_monotonic_get_ns() - phases[0]) {
-				measured_gpu_valid = false; // Invalid result or timestamp wrap.
-			}
-		}
-	}
-
-
-	/*
-	 * Free resources.
-	 */
-
-	if (use_compute) {
-		render_compute_fini(&render_c);
-	} else {
-		render_gfx_fini(&render_g);
-	}
-
-	if (timing) phases[5] = os_monotonic_get_ns();
+	if (timing) slot->end_ns = os_monotonic_get_ns();
+	r->next_slot = (r->next_slot + 1) % r->slot_count;
 	if (present == VK_ERROR_OUT_OF_DATE_KHR || present == VK_SUBOPTIMAL_KHR ||
 	    (present == VK_SUCCESS && r->acquired_suboptimal)) {
 		res = renderer_resize(r);
 		VK_CHK_WITH_RET(res, "renderer_resize", XRT_ERROR_VULKAN);
-	} else {
+	} else if (present != VK_SUCCESS) {
 		VK_CHK_WITH_RET(present, "comp_target_present", XRT_ERROR_VULKAN);
-		res = renderer_wait_for_present(r, desired_present_time_ns);
-		VK_CHK_WITH_RET(res, "renderer_wait_for_present", XRT_ERROR_VULKAN);
 	}
-
 	comp_target_update_timings(ct);
-
-	if (timing) {
-		phases[6] = os_monotonic_get_ns();
-		fprintf(stderr,
-		        "A081_COMP_TIMING frame=%" PRIu64 " mono_start_ns=%" PRIu64
-		        " acquire_update_ns=%" PRIu64 " dispatch_ns=%" PRIu64
-		        " present_call_ns=%" PRIu64 " frame_fence_ns=%" PRIu64
-		        " finish_query_ns=%" PRIu64 " wait_present_ns=%" PRIu64 " total_ns=%" PRIu64
-		        " gpu_duration_valid=%u gpu_duration_ns=%" PRIu64
-		        " compute=%u calibrated=%u present_wait_supported=%u\n",
-		        frame_id, phases[0], phases[1] - phases[0], phases[2] - phases[1],
-		        phases[3] - phases[2], phases[4] - phases[3], phases[5] - phases[4],
-		        phases[6] - phases[5], phases[6] - phases[0],
-		        (unsigned)measured_gpu_valid, measured_gpu_ns, (unsigned)use_compute,
-		        (unsigned)c->base.vk.has_EXT_calibrated_timestamps,
-		        (unsigned)ct->wait_for_present_supported);
-	}
 	return xret;
+
+frame_failed:
+	// A failed recording or submit leaves its WSI image acquired. Recreate the
+	// render resources and swapchain before trying to acquire another image.
+	comp_frame_clear_locked(&c->frame.rendering);
+	res = renderer_close_renderings_and_fences(r);
+	VK_CHK_ONLY_PRINT(res, "renderer_close_renderings_and_fences");
+	return XRT_ERROR_VULKAN;
 }
 
 struct comp_renderer *

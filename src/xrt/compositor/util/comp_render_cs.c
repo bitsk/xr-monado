@@ -581,7 +581,7 @@ comp_render_cs_layer(struct render_compute *render,
 	math_matrix_4x4_view_from_pose(world_pose_scanout_begin, &world_view_mat_scanout_begin);
 	math_matrix_4x4_view_from_pose(eye_pose, &eye_view);
 
-	struct render_buffer *ubo = &render->r->compute.layer.ubos[view_index];
+	struct render_buffer *ubo = &render->r->frame->layer_ubos[view_index];
 	struct render_compute_layer_ubo_data *ubo_data = ubo->mapped;
 
 	// Tightly pack layers in data struct.
@@ -749,7 +749,7 @@ comp_render_cs_layers(struct render_compute *render,
 	cmd_barrier_view_squash_images(            //
 	    render->r->vk,                         //
 	    d,                                     //
-	    render->r->cmd,                        // cmd
+	    render->r->frame->cmd,                        // cmd
 	    0,                                     // src_access_mask
 	    VK_ACCESS_SHADER_WRITE_BIT,            // dst_access_mask
 	    VK_IMAGE_LAYOUT_UNDEFINED,             // transition_from
@@ -778,7 +778,7 @@ comp_render_cs_layers(struct render_compute *render,
 	cmd_barrier_view_squash_images(            //
 	    render->r->vk,                         //
 	    d,                                     //
-	    render->r->cmd,                        // cmd
+	    render->r->frame->cmd,                        // cmd
 	    VK_ACCESS_SHADER_WRITE_BIT,            // src_access_mask
 	    VK_ACCESS_MEMORY_READ_BIT,             // dst_access_mask
 	    VK_IMAGE_LAYOUT_GENERAL,               // transition_from

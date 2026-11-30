@@ -182,7 +182,7 @@ target_has_images(struct comp_target *ct)
 }
 
 static VkResult
-target_acquire(struct comp_target *ct, uint32_t *out_index)
+target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index)
 {
 	struct debug_image_target *dit = (struct debug_image_target *)ct;
 
