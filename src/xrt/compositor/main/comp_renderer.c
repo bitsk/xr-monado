@@ -127,6 +127,7 @@ struct render_slot
 	enum render_slot_state state;
 	VkResult result;
 	int64_t frame_id, submit_ns, complete_ns;
+	int64_t direct_wait_entry_ns, direct_wake_target_ns, direct_present_target_ns;
 	uint64_t start_ns, acquired_ns, dispatched_ns, presented_ns, end_ns, reuse_wait_ns, wsi_wait_ns;
 	uint32_t depth;
 };
@@ -487,6 +488,12 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 			fprintf(stderr, "A081_COMP_SLOT frame=%" PRIi64 " slot=%u slots=%u outstanding=%u submit_ns=%" PRIi64
 			        " complete_ns=%" PRIi64 " reuse_wait_ns=%" PRIu64 " wsi_wait_ns=%" PRIu64 "\n",
 			        slot->frame_id, index, r->slot_count, slot->depth, slot->submit_ns, slot->complete_ns, slot->reuse_wait_ns, slot->wsi_wait_ns);
+			if (c->direct_scene) {
+				fprintf(stderr, "DIRECT_WAIT frame=%" PRIi64 " before_ns=%" PRIi64 " requested_ns=%" PRIi64
+				                " actual_ns=%" PRIu64 " desired_ns=%" PRIi64 "\n",
+				        slot->frame_id, slot->direct_wait_entry_ns, slot->direct_wake_target_ns,
+				        slot->start_ns, slot->direct_present_target_ns);
+			}
 			fprintf(stderr, "A081_COMP_TIMING frame=%" PRIi64 " mono_start_ns=%" PRIu64
 			        " acquire_update_ns=%" PRIu64 " dispatch_ns=%" PRIu64 " present_call_ns=%" PRIu64
 			        " frame_fence_ns=%" PRIu64 " finish_query_ns=%" PRIu64 " wait_present_ns=0 total_ns=%" PRIu64
@@ -1378,6 +1385,9 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	c->frame.rendering.desired_present_time_ns = desired;
 	c->frame.rendering.present_slop_ns = slop;
 	c->frame.rendering.predicted_display_time_ns = predicted;
+	struct render_slot *slot = &r->slots[r->next_slot];
+	const bool trace_wait = debug_get_bool_option_a081_frame_timing();
+	const int64_t wait_entry = trace_wait ? os_monotonic_get_ns() : 0;
 	u_wait_until(&c->base.sleeper, wake);
 	int64_t now = os_monotonic_get_ns();
 	comp_target_mark_wake_up(ct, c->frame.rendering.id, now);
@@ -1391,7 +1401,11 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) return ret;
 	r->acquired_buffer = (int32_t)image;
 	if (ret != VK_SUCCESS) return ret; // The caller must reopen and rebind its render pass.
-	struct render_slot *slot = &r->slots[r->next_slot];
+	if (trace_wait) {
+		slot->direct_wait_entry_ns = wait_entry;
+		slot->direct_wake_target_ns = wake;
+		slot->direct_present_target_ns = desired;
+	}
 	slot->start_ns = now;
 	slot->reuse_wait_ns = reuse_wait;
 	slot->wsi_wait_ns = wsi_wait;
