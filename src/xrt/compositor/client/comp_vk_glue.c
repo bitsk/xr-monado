@@ -69,7 +69,7 @@ xrt_gfx_vk_get_versions(struct xrt_api_requirements *ver)
 	ver->max_patch = (1024 - 1);
 }
 
-struct xrt_compositor_vk *
+xrt_result_t
 xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
                            VkInstance instance,
                            PFN_vkGetInstanceProcAddr get_instance_proc_addr,
@@ -83,9 +83,10 @@ xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
                            bool debug_utils_enabled,
                            bool renderdoc_enabled,
                            uint32_t queue_family_index,
-                           uint32_t queue_index)
+                           uint32_t queue_index,
+                           struct xrt_compositor_vk **out_compositor)
 {
-	struct client_vk_compositor *vcc = client_vk_compositor_create( //
+	return client_vk_compositor_create( //
 	    xcn,                                                        //
 	    instance,                                                   //
 	    get_instance_proc_addr,                                     //
@@ -99,7 +100,6 @@ xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
 	    debug_utils_enabled,                                        //
 	    renderdoc_enabled,                                          //
 	    queue_family_index,                                         //
-	    queue_index);                                               //
-
-	return &vcc->base;
+	    queue_index,                                                //
+	    out_compositor);
 }

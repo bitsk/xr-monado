@@ -100,7 +100,7 @@ struct client_vk_compositor
  * @public @memberof client_vk_compositor
  * @see xrt_compositor_native
  */
-struct client_vk_compositor *
+xrt_result_t
 client_vk_compositor_create(struct xrt_compositor_native *xcn,
                             VkInstance instance,
                             PFN_vkGetInstanceProcAddr getProc,
@@ -114,7 +114,8 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
                             bool debug_utils_enabled,
                             bool renderdoc_enabled,
                             uint32_t queueFamilyIndex,
-                            uint32_t queueIndex);
+                            uint32_t queueIndex,
+                            struct xrt_compositor_vk **out_compositor);
 
 
 #ifdef __cplusplus

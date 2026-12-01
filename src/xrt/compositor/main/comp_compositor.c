@@ -1179,6 +1179,7 @@ comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_composit
 	struct xrt_system_compositor_info info = {0};
 	compositor_client_info(c, c->xdev, XRT_VIEW_TYPE_STEREO, 2, c->settings.viewport_scale, &info);
 	info.max_layers = COMP_MULTI_DIRECT_PROJECTIONS;
+	c->base.base.base.info.requires_external_frame_sync = 1;
 	info.refresh_rate_count = 1;
 	info.refresh_rates_hz[0] = 1.0f / time_ns_to_s(c->frame_interval_ns);
 	c->base.base.base.get_display_refresh_rate = compositor_get_display_refresh_rate;

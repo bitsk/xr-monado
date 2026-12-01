@@ -137,7 +137,8 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 	vk_bundle *vk = &vk_bundle_storage;
 	comp_vulkan_results results{};
 	REQUIRE(comp_vulkan_init_bundle(vk, &args, &results));
-	struct xrt_compositor_vk *xcvk = xrt_gfx_vk_provider_create( //
+	struct xrt_compositor_vk *xcvk = nullptr;
+	xrt_result_t create_result = xrt_gfx_vk_provider_create( //
 	    xcn,                                                     //
 	    vk->instance,                                            //
 	    vkGetInstanceProcAddr,                                   //
@@ -159,7 +160,8 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 	    false,                         // debug_utils_enabled
 	    false,                         // renderdoc_enabled
 	    vk->main_queue->family_index,  //
-	    vk->main_queue->index);
+	    vk->main_queue->index, &xcvk);
+	REQUIRE(create_result == XRT_SUCCESS);
 	struct xrt_compositor *xc = &xcvk->base;
 
 	SECTION("CreateSwapchain calls native create")

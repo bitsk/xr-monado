@@ -23,6 +23,14 @@
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_results.h"
+#include <stddef.h>
+
+// IPC peers exchange this record verbatim, including clients built for 32-bit ABIs.
+_Static_assert(offsetof(struct xrt_compositor_info, requires_external_frame_sync) == 4, "sync capability offset");
+_Static_assert(offsetof(struct xrt_compositor_info, formats) == 8, "wire formats offset");
+_Static_assert(offsetof(struct xrt_compositor_info, max_texture_size) == 8 + 8 * XRT_MAX_SWAPCHAIN_FORMATS,
+               "wire texture limit offset");
+_Static_assert(sizeof(struct xrt_compositor_info) == 16 + 8 * XRT_MAX_SWAPCHAIN_FORMATS, "wire compositor info size");
 
 #ifdef XRT_GRAPHICS_SYNC_HANDLE_IS_FD
 #include <unistd.h>
@@ -1303,6 +1311,10 @@ ipc_handle_compositor_layer_sync(volatile struct ipc_client_state *ics,
 		return XRT_ERROR_INVALID_ARGUMENT;
 	}
 	struct ipc_layer_slot copy = ism->slots[slot_id];
+	if (ics->xc->info.requires_external_frame_sync && copy.layer_count && !xrt_graphics_sync_handle_is_valid(sync_handle)) {
+		IPC_ERROR(ics->server, "A nonempty direct projection requires a native fence or a timeline point");
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
 
 
 	/*

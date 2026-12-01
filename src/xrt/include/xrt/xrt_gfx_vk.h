@@ -56,7 +56,7 @@ xrt_gfx_vk_get_versions(struct xrt_api_requirements *ver);
  * @ingroup xrt_iface
  * @public @memberof xrt_compositor_native
  */
-struct xrt_compositor_vk *
+xrt_result_t
 xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
                            VkInstance instance,
                            PFN_vkGetInstanceProcAddr get_instance_proc_addr,
@@ -70,7 +70,8 @@ xrt_gfx_vk_provider_create(struct xrt_compositor_native *xcn,
                            bool debug_utils_enabled,
                            bool renderdoc_enabled,
                            uint32_t queue_family_index,
-                           uint32_t queue_index);
+                           uint32_t queue_index,
+                           struct xrt_compositor_vk **out_compositor);
 
 
 #ifdef __cplusplus
