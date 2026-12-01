@@ -62,6 +62,9 @@ comp_renderer_destroy(struct comp_renderer **ptr_r);
 XRT_CHECK_RESULT xrt_result_t
 comp_renderer_draw(struct comp_renderer *r);
 
+VkResult
+comp_direct_overwrite_target(struct comp_renderer *r, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb);
+
 void
 comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu);
 

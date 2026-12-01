@@ -179,6 +179,8 @@ struct comp_renderer
 	 * target's format so will be recreated each time the target changes.
 	 */
 	struct render_gfx_render_pass target_render_pass;
+	struct render_gfx_render_pass overwrite_pass;
+	struct render_gfx_target_resources *overwrite_targets;
 
 	/*!
 	 * Array of "rendering" target resources equal in size to the number of
@@ -584,12 +586,24 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 			VkResult ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_CLEAR,
 			                                             r->c->target->final_layout, true, &r->target_render_pass.render_pass);
 			VK_CHK_AND_RET(ret, "direct panel render pass");
+			r->overwrite_pass.r = &r->c->nr;
+			ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+			                                    r->c->target->final_layout, false, &r->overwrite_pass.render_pass);
+			VK_CHK_AND_RET(ret, "direct panel overwrite pass");
+			r->overwrite_targets = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
+			if (!r->overwrite_targets) return VK_ERROR_OUT_OF_HOST_MEMORY;
 		} else if (!render_gfx_render_pass_init(&r->target_render_pass, &r->c->nr, r->c->target->format,
 		                                        VK_ATTACHMENT_LOAD_OP_CLEAR, r->c->target->final_layout)) {
 			return VK_ERROR_INITIALIZATION_FAILED;
 		}
 
 		for (uint32_t i = 0; i < r->buffer_count; ++i) {
+			if (r->overwrite_targets &&
+			    !render_gfx_target_resources_init(&r->overwrite_targets[i], &r->c->nr, &r->overwrite_pass,
+			                                      r->c->target->images[i].view,
+			                                      (VkExtent2D){r->c->target->width, r->c->target->height})) {
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
 			if (!renderer_build_rendering_target_resources(r, &r->rtr_array[i], i)) {
 				return VK_ERROR_INITIALIZATION_FAILED;
 			}
@@ -631,6 +645,15 @@ renderer_close_renderings_and_fences(struct comp_renderer *r)
 				render_gfx_target_resources_fini(&r->rtr_array[i]);
 			}
 		}
+
+		if (r->overwrite_targets) {
+			for (uint32_t i = 0; i < r->buffer_count; ++i) {
+				if (r->overwrite_targets[i].framebuffer) render_gfx_target_resources_fini(&r->overwrite_targets[i]);
+			}
+			free(r->overwrite_targets);
+			r->overwrite_targets = NULL;
+		}
+		if (r->overwrite_pass.render_pass) render_gfx_render_pass_fini(&r->overwrite_pass);
 
 		// Close the render pass used for rendering to the target.
 		if (r->target_render_pass.render_pass) {
@@ -1343,6 +1366,15 @@ comp_renderer_destroy(struct comp_renderer **ptr_r)
 
 	free(r);
 	*ptr_r = NULL;
+}
+
+VkResult
+comp_direct_overwrite_target(struct comp_renderer *r, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb)
+{
+	if (image >= r->buffer_count) return VK_ERROR_INITIALIZATION_FAILED;
+	*pass = r->overwrite_pass.render_pass;
+	*fb = r->overwrite_targets[image].framebuffer;
+	return VK_SUCCESS;
 }
 
 void

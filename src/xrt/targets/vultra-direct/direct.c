@@ -174,6 +174,12 @@ transfer_projection_images(struct vultra_direct *d, bool acquire)
 }
 
 int32_t
+vultra_direct_overwrite_target(struct vultra_direct *d, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb)
+{
+	return comp_direct_overwrite_target(d->c->r, image, pass, fb);
+}
+
+int32_t
 vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame)
 {
 	if (d->ipc) {

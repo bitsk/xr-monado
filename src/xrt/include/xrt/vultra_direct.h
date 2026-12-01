@@ -86,6 +86,10 @@ int32_t
 vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessengerCreateInfoEXT *validation,
                    struct vultra_direct **out, struct vultra_direct_gpu *gpu);
 
+// Colour-only DONT_CARE target. The caller must write every pixel of this swapchain image.
+int32_t
+vultra_direct_overwrite_target(struct vultra_direct *d, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb);
+
 // The previous submission using frame.slot has completed when this returns.
 int32_t
 vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame);
@@ -102,7 +106,7 @@ vultra_direct_views_at(struct vultra_direct *d, int64_t monotonic_ns, struct vul
                        uint32_t *relation_flags);
 
 // cmd is recording outside of any render pass. The caller records one graphics pass
-// into frame.framebuffer before present. Optional binary sync-file semaphores
+// into the selected framebuffer for frame.image_index before present. Optional binary sync-file semaphores
 // bracket external image sampling. Their lifetime extends through GPU slot retirement.
 int32_t
 vultra_direct_present(struct vultra_direct *d, uint32_t acquire_count, const VkSemaphore *acquires,
