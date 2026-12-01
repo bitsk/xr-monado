@@ -289,6 +289,17 @@ fn request_stereo(directory: &Path) -> Result<Option<File>> {
     Ok(shared_lock(&file)?.then_some(file))
 }
 
+fn unpublished_slot(
+    header: &[u8; 64],
+    payload_bytes: u64,
+    rows: u64,
+    strides: std::ops::RangeInclusive<u64>,
+) -> bool {
+    *header == [0; 64]
+        && payload_bytes.is_multiple_of(rows)
+        && strides.contains(&(payload_bytes / rows))
+}
+
 fn snapshot(
     directory: &Path,
     slot: u32,
@@ -296,7 +307,9 @@ fn snapshot(
     width: usize,
     height: usize,
 ) -> Result<Option<Frame>> {
-    let max_stride = (width * 2 * 5 / 4).div_ceil(256) * 256;
+    let min_stride = width * 2 * 5 / 4;
+    let max_stride = min_stride.div_ceil(256) * 256;
+    let rows = (height * 2) as u64;
     // Inspect small headers under a nonblocking lock. Read just the newest image.
     let mut selected: Option<(File, u64, u64, u64, usize, usize)> = None;
     for index in 0..3 {
@@ -324,6 +337,10 @@ fn snapshot(
         }
         let mut header = [0u8; 64];
         file.read_exact(&mut header).context("read QSP1 header")?;
+        // Ring files are preallocated before their first frame is published.
+        if unpublished_slot(&header, meta.len() - 64, rows, min_stride as u64..=max_stride as u64) {
+            continue;
+        }
         let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().expect("QSP1 word"));
         let wide = |at| u64::from_le_bytes(header[at..at + 8].try_into().expect("QSP1 timestamp"));
         let (stride, bytes) = (word(16) as usize, word(28) as usize);
@@ -335,7 +352,7 @@ fn snapshot(
                 && word(12) as usize == height * 2
                 && word(20) == u32::from_le_bytes(*b"pRAA")
                 && word(24) == slot
-                && (width * 2 * 5 / 4..=max_stride).contains(&stride)
+                && (min_stride..=max_stride).contains(&stride)
                 && bytes == stride * height * 2
                 && meta.len() == 64 + bytes as u64,
             "malformed QSP1 slot {slot} index {index}: magic={:#x} v={} dimensions={}x{} expected={}x{} stride={stride} fourcc={:#x} camera={} payload={bytes} file_bytes={}",
@@ -1152,6 +1169,18 @@ impl Drop for Passthrough {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_zero_header_in_a_full_ring_allocation_is_unpublished() {
+        let rows = 1728;
+        let capacity = 2160 * rows;
+        let mut header = [0; 64];
+        assert!(unpublished_slot(&header, capacity, rows, 2160..=2304));
+        assert!(!unpublished_slot(&header, capacity - 1, rows, 2160..=2304));
+        assert!(!unpublished_slot(&header, 2048 * rows, rows, 2160..=2304));
+        header[24] = 4;
+        assert!(!unpublished_slot(&header, capacity, rows, 2160..=2304));
+    }
 
     #[test]
     fn stale_generation_and_future_camera_timestamps_are_excluded() {
