@@ -279,6 +279,7 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args,
 
 	struct vk_device_features device_features = {
 	    .sampler_anisotropy = vk_args->direct_scene,
+	    .dual_src_blend = vk_args->direct_scene,
 	    .shader_image_gather_extended = true,
 	    .shader_storage_image_write_without_format = true,
 	    .storage_buffer_8bit_access = true,
