@@ -61,6 +61,10 @@ struct comp_vulkan_arguments
 
 	//! Vulkan physical device index for clients to use, -1 for auto.
 	int client_gpu_index;
+
+	bool direct_scene;
+	const VkDebugUtilsMessengerCreateInfoEXT *validation;
+	VkDebugUtilsMessengerEXT *validation_messenger;
 };
 
 /*!

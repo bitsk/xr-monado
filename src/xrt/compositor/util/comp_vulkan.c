@@ -214,7 +214,11 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 	    .apiVersion = vk_args->required_instance_version,
 	};
 
+	const char *validation_layer = "VK_LAYER_KHRONOS_validation";
 	VkInstanceCreateInfo instance_info = {
+	    .pNext = vk_args->validation,
+	    .enabledLayerCount = vk_args->validation ? 1 : 0,
+	    .ppEnabledLayerNames = vk_args->validation ? &validation_layer : NULL,
 	    .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
 	    .pApplicationInfo = &app_info,
 	    .enabledExtensionCount = u_extension_list_get_size(instance_ext_list),
@@ -223,6 +227,7 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 
 	ret = vk->vkCreateInstance(&instance_info, NULL, &vk->instance);
 	if (ret != VK_SUCCESS) {
+		u_extension_list_destroy(&instance_ext_list);
 		VK_ERROR_RET(vk, "vkCreateInstance", "Failed to create Vulkan instance", ret);
 		return ret;
 	}
@@ -247,6 +252,11 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 		return ret;
 	}
 
+	if (vk_args->validation != NULL) {
+		PFN_vkCreateDebugUtilsMessengerEXT create = (PFN_vkCreateDebugUtilsMessengerEXT)
+		    vk->vkGetInstanceProcAddr(vk->instance, "vkCreateDebugUtilsMessengerEXT");
+		ret = create(vk->instance, vk_args->validation, NULL, vk_args->validation_messenger);
+	}
 	return ret;
 }
 
@@ -268,6 +278,7 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args,
 	};
 
 	struct vk_device_features device_features = {
+	    .sampler_anisotropy = vk_args->direct_scene,
 	    .shader_image_gather_extended = true,
 	    .shader_storage_image_write_without_format = true,
 	    .storage_buffer_8bit_access = true,
@@ -285,8 +296,9 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args,
 		return ret;
 	}
 
-	// No other way then to try to see if realtime is available.
-	for (size_t i = 0; i < ARRAY_SIZE(prios); i++) {
+	// The desktop render loop is paced on the CRTC; it needs an ordinary graphics queue.
+	size_t first_priority = vk_args->direct_scene ? ARRAY_SIZE(prios) - 1 : 0;
+	for (size_t i = first_priority; i < ARRAY_SIZE(prios); i++) {
 		ret = vk_create_device(                  //
 		    vk,                                  //
 		    only_compute_queue,                  // compute_only

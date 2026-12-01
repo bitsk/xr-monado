@@ -45,7 +45,7 @@ extern "C" {
  * Maximum number of semaphores that can be accumulated in semaphore
  * lists. Should be enough for typical compositor use cases.
  */
-#define VK_SEMAPHORE_LIST_MAX_COUNT 4
+#define VK_SEMAPHORE_LIST_MAX_COUNT 17 // 16 scene surfaces and one WSI semaphore
 
 
 /*!

@@ -44,6 +44,7 @@
  */
 
 #include "xrt/xrt_compiler.h"
+#include "xrt/vultra_direct.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_config_have.h"
 #include "xrt/xrt_results.h"
@@ -456,6 +457,11 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	vk_deinit_mutex(vk);
 
+	if (c->validation_messenger != VK_NULL_HANDLE) {
+		PFN_vkDestroyDebugUtilsMessengerEXT destroy = (PFN_vkDestroyDebugUtilsMessengerEXT)
+		    vk->vkGetInstanceProcAddr(vk->instance, "vkDestroyDebugUtilsMessengerEXT");
+		destroy(vk->instance, c->validation_messenger, NULL);
+	}
 	if (vk->instance != VK_NULL_HANDLE) {
 		vk->vkDestroyInstance(vk->instance, NULL);
 		vk->instance = VK_NULL_HANDLE;
@@ -678,6 +684,10 @@ compositor_init_vulkan(struct comp_compositor *c)
 	struct u_extension_list_builder *required_instance_ext_builder = u_extension_list_builder_create();
 	struct u_extension_list_builder *optional_instance_ext_builder = u_extension_list_builder_create();
 
+	if (c->validation) {
+		u_extension_list_builder_append(required_instance_ext_builder, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+	}
+
 	// Every backend needs at least the common extensions.
 	u_extension_list_builder_append_array(       //
 	    required_instance_ext_builder,           //
@@ -717,6 +727,17 @@ compositor_init_vulkan(struct comp_compositor *c)
 	struct u_extension_list_builder *required_device_ext_builder = u_extension_list_builder_create();
 	struct u_extension_list_builder *optional_device_ext_builder = u_extension_list_builder_create();
 
+#ifdef XRT_OS_LINUX
+	if (c->direct_scene && strcmp(c->target_factory->identifier, "vk_display") == 0) {
+		const char *imports[] = {
+		    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+		    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+		    VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+		};
+		u_extension_list_builder_append_array(required_device_ext_builder, imports, ARRAY_SIZE(imports));
+	}
+#endif
+
 	// Required device extensions.
 	u_extension_list_builder_append_array(       //
 	    required_device_ext_builder,             //
@@ -742,7 +763,8 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    u_extension_list_builder_build(&optional_device_ext_builder);
 
 	// Select required Vulkan version, suitable for both compositor and target
-	uint32_t required_instance_version = MAX(c->target_factory->required_instance_version, VK_API_VERSION_1_0);
+	uint32_t min_version = c->direct_scene ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
+	uint32_t required_instance_version = MAX(c->target_factory->required_instance_version, min_version);
 
 
 	/*
@@ -757,6 +779,9 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    .required_device_extensions = required_device_ext_list,
 	    .optional_device_extensions = optional_device_ext_list,
 	    .log_level = c->settings.log_level,
+	    .direct_scene = c->direct_scene,
+	    .validation = c->validation,
+	    .validation_messenger = &c->validation_messenger,
 	    .only_compute_queue = c->settings.use_compute,
 	    .direct_display = strcmp(c->target_factory->identifier, "vk_display") == 0,
 	    .selected_gpu_index = c->settings.selected_gpu_index,
@@ -1079,6 +1104,54 @@ compositor_get_view_config(struct xrt_compositor_native *xcn,
 
 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 }
+
+struct comp_compositor *
+comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation)
+{
+	const struct comp_target_factory *factory = NULL;
+	for (size_t i = 0; i < ARRAY_SIZE(ctfs); i++) {
+		if (strcmp(ctfs[i]->identifier, target) == 0) {
+			factory = ctfs[i];
+			break;
+		}
+	}
+	if (factory == NULL || xdev->hmd == NULL || xdev->hmd->view_count != 2) {
+		U_LOG_E("Direct scene requires target '%s' and a stereo HMD", target);
+		return NULL;
+	}
+	struct comp_compositor *c = U_TYPED_CALLOC(struct comp_compositor);
+	if (c == NULL) return NULL;
+	c->direct_scene = true;
+	c->validation = validation;
+	c->xdev = xdev;
+	c->frame.waited.id = c->frame.rendering.id = -1;
+	comp_base_init(&c->base);
+	c->base.base.base.destroy = compositor_destroy;
+	chl_scratch_init(&c->scratch); // CPU debug locks only. No eye images.
+	comp_settings_init(&c->settings, xdev);
+	c->settings.use_compute = false;
+	c->frame_interval_ns = c->settings.nominal_frame_interval_ns;
+
+	if (!compositor_check_and_prepare_xdev(c, xdev) || !compositor_init_window_pre_vulkan(c, factory) ||
+	    !compositor_init_vulkan(c) || !compositor_init_window_post_vulkan(c) || !compositor_init_swapchain(c)) {
+		goto fail;
+	}
+	c->settings.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+	c->nr.vk = &c->base.vk;
+	c->nr.view_count = 2;
+	c->settings.format_count = 2;
+	c->settings.formats[0] = VK_FORMAT_B8G8R8A8_SRGB;
+	c->settings.formats[1] = VK_FORMAT_R8G8B8A8_SRGB;
+	c->r = comp_renderer_create(c, (VkExtent2D){0});
+	if (c->r == NULL || !comp_target_has_images(c->target)) goto fail;
+	comp_target_set_title(c->target, "Vultra-Direct");
+	return c;
+
+fail:
+	compositor_destroy(&c->base.base.base);
+	return NULL;
+}
+
 
 xrt_result_t
 comp_main_create_system_compositor(struct xrt_device *xdev,

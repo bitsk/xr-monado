@@ -142,7 +142,10 @@ vktest_init_bundle(struct vk_bundle *vk)
 	                           false /* direct_display */,
 	                           true /*timeline_semaphore*/,
 	                           -1,
-	                           -1};
+	                           -1,
+	                           false /* direct_scene */,
+	                           nullptr,
+	                           nullptr};
 	comp_vulkan_results results{};
 	bool success = comp_vulkan_init_bundle(vk, &args, &results);
 

@@ -153,10 +153,10 @@ comp_window_xcb_destroy(struct comp_target *ct)
 
 	comp_target_swapchain_cleanup(&w_xcb->base);
 
-	xcb_destroy_window(w_xcb->connection, w_xcb->window);
+	if (w_xcb->window) xcb_destroy_window(w_xcb->connection, w_xcb->window);
 	xcb_disconnect(w_xcb->connection);
 
-	for (uint16_t i = 0; i > w_xcb->display_count; i++)
+	for (uint16_t i = 0; i < w_xcb->display_count; i++)
 		free(w_xcb->displays[i].name);
 
 	free(w_xcb->displays);

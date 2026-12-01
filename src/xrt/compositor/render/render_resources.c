@@ -885,7 +885,7 @@ mapped_uniform(struct vk_bundle *vk, struct render_buffer *buffer, size_t size)
 }
 
 VkResult
-render_frame_resources_init(struct render_resources *r, struct render_frame_resources *frame, bool compute)
+render_frame_commands_init(struct render_resources *r, struct render_frame_resources *frame)
 {
 	struct vk_bundle *vk = r->vk;
 	VkCommandPoolCreateInfo pool = {
@@ -909,8 +909,14 @@ render_frame_resources_init(struct render_resources *r, struct render_frame_reso
 	    .queryCount = RENDER_QUERY_COUNT,
 	};
 	ret = vk->vkCreateQueryPool(vk->device, &queries, NULL, &frame->query_pool);
-	VK_CHK_AND_RET(ret, "vkCreateQueryPool");
+	return ret;
+}
 
+VkResult
+render_frame_resources_init(struct render_resources *r, struct render_frame_resources *frame, bool compute)
+{
+	struct vk_bundle *vk = r->vk;
+	VkResult ret;
 	struct vk_descriptor_pool_info descriptors = {.uniform_per_descriptor_count = 1};
 	if (compute) {
 		descriptors.descriptor_count = 1 + r->view_count;

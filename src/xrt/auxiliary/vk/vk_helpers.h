@@ -89,6 +89,7 @@ struct vk_bundle
 	 *
 	 * Should not be used directly, @see main_queue, graphics_queue, encode_queue
 	 */
+	uint32_t initialized_queue_mutexes;
 	struct vk_bundle_queue queues[VK_BUNDLE_MAX_QUEUES];
 
 	/*!
@@ -186,6 +187,8 @@ struct vk_bundle
 
 		//! Valid bits in the queue selected.
 		uint32_t timestamp_valid_bits;
+
+		bool sampler_anisotropy;
 
 		//! Were timeline semaphore requested, available, and enabled?
 		bool timeline_semaphore;
@@ -858,6 +861,7 @@ vk_select_physical_device(struct vk_bundle *vk, int forced_index);
  */
 struct vk_device_features
 {
+	bool sampler_anisotropy;
 	bool shader_image_gather_extended;
 	bool shader_storage_image_write_without_format;
 	bool null_descriptor;

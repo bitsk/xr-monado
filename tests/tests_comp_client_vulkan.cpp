@@ -129,7 +129,10 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 	                           false /* direct_display */,
 	                           true /*timeline_semaphore*/,
 	                           -1,
-	                           -1};
+	                           -1,
+	                           false /* direct_scene */,
+	                           nullptr,
+	                           nullptr};
 	vk_bundle vk_bundle_storage{};
 	vk_bundle *vk = &vk_bundle_storage;
 	comp_vulkan_results results{};

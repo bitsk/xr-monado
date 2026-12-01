@@ -1162,7 +1162,9 @@ comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 		abort();
 	}
 	destroy_target_images(cts);
-	vk->vkDestroySwapchainKHR(vk->device, cts->swapchain.handle, NULL);
+	if (cts->swapchain.handle != VK_NULL_HANDLE) {
+		vk->vkDestroySwapchainKHR(vk->device, cts->swapchain.handle, NULL);
+	}
 
 	if (cts->surface.handle != VK_NULL_HANDLE) {
 		vk->vkDestroySurfaceKHR( //

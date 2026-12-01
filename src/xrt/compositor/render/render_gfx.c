@@ -39,8 +39,8 @@ vk_from_render(struct render_gfx *render)
 	return render->r->vk;
 }
 
-XRT_CHECK_RESULT static VkResult
-create_implicit_render_pass(struct vk_bundle *vk,
+XRT_CHECK_RESULT VkResult
+render_gfx_create_render_pass(struct vk_bundle *vk,
                             VkFormat format,
                             VkAttachmentLoadOp load_op,
                             VkImageLayout final_layout,
@@ -721,7 +721,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	VkResult ret;
 	rgrp->r = r;
 
-	ret = create_implicit_render_pass( //
+	ret = render_gfx_create_render_pass( //
 	    vk,                            //
 	    format,                        // target_format
 	    load_op,                       //

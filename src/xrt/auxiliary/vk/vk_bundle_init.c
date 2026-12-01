@@ -753,6 +753,7 @@ filter_device_features(struct vk_bundle *vk,
 	CHECK(ext_fmt_resolve, ext_fmt_resolve_info.externalFormatResolve);
 #endif
 
+	CHECK(sampler_anisotropy, physical_device_features.features.samplerAnisotropy);
 	CHECK(shader_image_gather_extended, physical_device_features.features.shaderImageGatherExtended);
 
 	CHECK(shader_storage_image_write_without_format,
@@ -878,6 +879,7 @@ vk_create_device(struct vk_bundle *vk,
 
 	struct vk_device_features device_features = {0};
 	filter_device_features(vk, vk->physical_device, optional_device_features, &device_features);
+	vk->features.sampler_anisotropy = device_features.sampler_anisotropy;
 	vk->features.timeline_semaphore = device_features.timeline_semaphore;
 	vk->features.synchronization_2 = device_features.synchronization_2;
 	vk->features.present_wait = device_features.present_wait;
@@ -1035,6 +1037,7 @@ vk_create_device(struct vk_bundle *vk,
 #endif
 
 	VkPhysicalDeviceFeatures enabled_features = {
+	    .samplerAnisotropy = device_features.sampler_anisotropy,
 	    .shaderImageGatherExtended = device_features.shader_image_gather_extended,
 	    .shaderStorageImageWriteWithoutFormat = device_features.shader_storage_image_write_without_format,
 	};
@@ -1168,10 +1171,11 @@ vk_init_mutex(struct vk_bundle *vk)
 	for (uint32_t i = 0; i < ARRAY_SIZE(vk->queues); ++i) {
 		struct vk_bundle_queue *q = &vk->queues[i];
 
-		if (os_mutex_init(&q->mutex) < 0) {
+		if (os_mutex_init(&q->mutex) != 0) {
 			VK_ERROR(vk, "failed to initialize queue mutex");
 			return VK_ERROR_INITIALIZATION_FAILED;
 		}
+		vk->initialized_queue_mutexes++;
 	}
 	return VK_SUCCESS;
 }
@@ -1181,8 +1185,8 @@ vk_deinit_mutex(struct vk_bundle *vk)
 {
 	assert(vk != NULL);
 
-	for (uint32_t i = 0; i < ARRAY_SIZE(vk->queues); ++i) {
-		struct vk_bundle_queue *q = &vk->queues[i];
+	while (vk->initialized_queue_mutexes) {
+		struct vk_bundle_queue *q = &vk->queues[--vk->initialized_queue_mutexes];
 		os_mutex_destroy(&q->mutex);
 		q->mutex = (struct os_mutex){0};
 	}

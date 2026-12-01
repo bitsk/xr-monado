@@ -553,6 +553,9 @@ render_resources_init(struct render_resources *r,
  * @public @memberof render_resources
  */
 VkResult
+render_frame_commands_init(struct render_resources *r, struct render_frame_resources *frame);
+
+VkResult
 render_frame_resources_init(struct render_resources *r, struct render_frame_resources *frame, bool compute);
 
 void
@@ -735,6 +738,10 @@ struct render_gfx_render_pass
  *
  * @public @memberof render_gfx_render_pass
  */
+VkResult
+render_gfx_create_render_pass(struct vk_bundle *vk, VkFormat format, VkAttachmentLoadOp load_op,
+                              VkImageLayout final_layout, VkRenderPass *out);
+
 bool
 render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
                             struct render_resources *r,

@@ -52,6 +52,10 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 	list(APPEND tests tests_levenbergmarquardt)
 endif()
 
+if(TARGET vultra-direct AND XRT_HAVE_XCB)
+	list(APPEND tests tests_vultra_direct)
+endif()
+
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
 	target_link_libraries(${testname} PRIVATE xrt-external-catch2)
@@ -61,6 +65,9 @@ foreach(testname ${tests})
 endforeach()
 
 # For tests that require more than just aux_util, link those other libs down here.
+if(TARGET tests_vultra_direct)
+	target_link_libraries(tests_vultra_direct PRIVATE vultra-direct Vulkan::Vulkan)
+endif()
 
 if(XRT_BUILD_DRIVER_A081)
 	target_include_directories(tests_qiyu_controllers PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/common)

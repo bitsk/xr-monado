@@ -14,6 +14,8 @@
 #include "render/render_interface.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_frame.h"
+#include "xrt/vultra_direct.h"
+#include "util/u_wait.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_results.h"
 
@@ -496,9 +498,11 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 			        (unsigned)vk->has_EXT_calibrated_timestamps, (unsigned)c->target->wait_for_present_supported);
 		}
 	}
-	chl_frame_state_fini(&slot->frame_state);
-	VkResult reset = r->settings->use_compute ? render_compute_fini(&slot->compute) : render_gfx_fini(&slot->gfx);
-	if (ret == VK_SUCCESS) ret = reset;
+	if (!c->direct_scene) {
+		chl_frame_state_fini(&slot->frame_state);
+		VkResult reset = r->settings->use_compute ? render_compute_fini(&slot->compute) : render_gfx_fini(&slot->gfx);
+		if (ret == VK_SUCCESS) ret = reset;
+	}
 	os_thread_helper_lock(&r->completion);
 	slot->state = SLOT_FREE;
 	os_thread_helper_unlock(&r->completion);
@@ -554,13 +558,13 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		r->rtr_array = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
 		if (!r->rtr_array) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-		bool initialized = render_gfx_render_pass_init(     //
-		    &r->target_render_pass,      // rgrp
-		    &r->c->nr,                   // struct render_resources
-		    r->c->target->format,        //
-		    VK_ATTACHMENT_LOAD_OP_CLEAR, // load_op
-		    r->c->target->final_layout); // final_layout
-		if (!initialized) {
+		if (r->c->direct_scene) {
+			r->target_render_pass.r = &r->c->nr;
+			VkResult ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_CLEAR,
+			                                             r->c->target->final_layout, &r->target_render_pass.render_pass);
+			VK_CHK_AND_RET(ret, "direct panel render pass");
+		} else if (!render_gfx_render_pass_init(&r->target_render_pass, &r->c->nr, r->c->target->format,
+		                                        VK_ATTACHMENT_LOAD_OP_CLEAR, r->c->target->final_layout)) {
 			return VK_ERROR_INITIALIZATION_FAILED;
 		}
 
@@ -572,7 +576,7 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 	}
 
 	// Scratch has one image per view and slot. A larger WSI chain can still expose all of its images.
-	r->slot_count = MIN(r->buffer_count, COMP_SCRATCH_NUM_IMAGES);
+	r->slot_count = MIN(r->buffer_count, r->c->direct_scene ? 2u : COMP_SCRATCH_NUM_IMAGES);
 	r->slots = U_TYPED_ARRAY_CALLOC(struct render_slot, r->slot_count);
 	if (!r->slots) return VK_ERROR_OUT_OF_HOST_MEMORY;
 	for (uint32_t i = 0; i < r->slot_count; i++) {
@@ -580,6 +584,9 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 		VkResult ret = vk->vkCreateFence(vk->device, &info, NULL, &slot->fence);
 		VK_CHK_AND_RET(ret, "vkCreateFence");
+		ret = render_frame_commands_init(&r->c->nr, &slot->resources);
+		VK_CHK_AND_RET(ret, "render_frame_commands_init");
+		if (r->c->direct_scene) continue;
 		ret = render_frame_resources_init(&r->c->nr, &slot->resources, use_compute);
 		VK_CHK_AND_RET(ret, "render_frame_resources_init");
 	}
@@ -729,6 +736,8 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	r->acquired_buffer = -1;
 	r->rtr_array = NULL;
 
+	if (c->direct_scene) return true;
+
 	// Setup the scratch images.
 	bool bret = chl_scratch_ensure( //
 	    &c->scratch,                // scratch
@@ -756,7 +765,8 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 }
 
 static XRT_CHECK_RESULT VkResult
-renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineStageFlags pipeline_stage_flag)
+renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineStageFlags pipeline_stage_flag,
+                      uint32_t acquire_count, const VkSemaphore *acquires, uint32_t release_count, const VkSemaphore *releases)
 {
 	COMP_TRACE_MARKER();
 
@@ -788,6 +798,13 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 
 	// Add signal semaphore (render_complete to target).
 	ADD_SIGNAL(signal_sems, ct->semaphores.render_complete, ct->semaphores.render_complete_is_timeline);
+
+	for (uint32_t i = 0; i < acquire_count; i++) {
+		vk_semaphore_list_wait_add_binary(&wait_sems, acquires[i], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+	}
+	for (uint32_t i = 0; i < release_count; i++) {
+		vk_semaphore_list_signal_add_binary(&signal_sems, releases[i]);
+	}
 
 	// Build the submit info struct, handles all of the semaphores for us.
 	vk_submit_info_builder_prepare( //
@@ -906,6 +923,7 @@ renderer_fini(struct comp_renderer *r)
 	// Command buffers
 	VkResult ret = renderer_close_renderings_and_fences(r);
 	VK_CHK_ONLY_PRINT(ret, "renderer_close_renderings_and_fences");
+	if (r->c->direct_scene) return;
 
 	// Do before layer render just in case it holds any references.
 	comp_mirror_fini(&r->mirror_to_debug_gui, vk);
@@ -986,7 +1004,7 @@ dispatch_graphics(struct comp_renderer *r,
 	}
 
 	// Everything is ready, submit to the queue.
-	ret = renderer_submit_queue(r, render->r->frame->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	ret = renderer_submit_queue(r, render->r->frame->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, NULL, 0, NULL);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 
 	return ret;
@@ -1061,7 +1079,7 @@ dispatch_compute(struct comp_renderer *r,
 	}
 
 	// Everything is ready, submit to the queue.
-	ret = renderer_submit_queue(r, render->r->frame->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	ret = renderer_submit_queue(r, render->r->frame->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, NULL, 0, NULL);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 
 	return ret;
@@ -1302,6 +1320,125 @@ comp_renderer_destroy(struct comp_renderer **ptr_r)
 	free(r);
 	*ptr_r = NULL;
 }
+
+void
+comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu)
+{
+	struct comp_compositor *c = r->c;
+	struct vk_bundle *vk = &c->base.vk;
+	struct xrt_hmd_parts *hmd = c->xdev->hmd;
+	VkPhysicalDeviceProperties properties;
+	vk->vkGetPhysicalDeviceProperties(vk->physical_device, &properties);
+	*gpu = (struct vultra_direct_gpu){
+	    .instance = vk->instance,
+	    .physical_device = vk->physical_device,
+	    .device = vk->device,
+	    .queue = vk->main_queue->queue,
+	    .queue_family = vk->main_queue->family_index,
+	    .image_count = r->buffer_count,
+	    .slot_count = r->slot_count,
+	    .format = c->target->format,
+	    .extent = {c->target->width, c->target->height},
+	    .render_pass = r->target_render_pass.render_pass,
+	    .vertices = hmd->distortion.mesh.vertices,
+	    .indices = (const uint32_t *)hmd->distortion.mesh.indices,
+	    .vertex_count = hmd->distortion.mesh.vertex_count,
+	    .index_count = hmd->distortion.mesh.index_count_total,
+	    .anisotropy = vk->features.sampler_anisotropy ? properties.limits.maxSamplerAnisotropy : 1.0f,
+	    .external_images = strcmp(c->target_factory->identifier, "vk_display") == 0,
+	    .position_tracking_supported = c->xdev->supported.position_tracking,
+	};
+	struct render_viewport_data views[XRT_MAX_VIEWS];
+	struct xrt_matrix_2x2 rotations[XRT_MAX_VIEWS];
+	calc_viewport_data(r, views, 2);
+	calc_vertex_rot_data(r, rotations, 2);
+	for (uint32_t i = 0; i < 2; ++i) {
+		const struct xrt_fov *fov = &hmd->distortion.fov[i];
+		gpu->eyes[i] = (struct vultra_direct_eye){
+		    .viewport = {views[i].x, views[i].y, views[i].w, views[i].h},
+		    .tan_fov = {tanf(fov->angle_left), tanf(fov->angle_right), tanf(fov->angle_up), tanf(fov->angle_down)},
+		    .first_index = hmd->distortion.mesh.index_offsets[i],
+		    .index_count = hmd->distortion.mesh.index_counts[i],
+		};
+		memcpy(gpu->eyes[i].rotation, rotations[i].v, sizeof(rotations[i].v));
+	}
+}
+
+VkResult
+comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out)
+{
+	struct comp_compositor *c = r->c;
+	struct comp_target *ct = c->target;
+	if (r->acquired_buffer >= 0) return VK_ERROR_INITIALIZATION_FAILED;
+	comp_target_flush(ct);
+	VkResult ret = comp_target_update_timings(ct);
+	if (ret != VK_SUCCESS) return ret;
+	int64_t wake, period, desired, slop, predicted;
+	comp_target_calc_frame_pacing(ct, &c->frame.rendering.id, &wake, &desired, &slop, &predicted, &period);
+	c->frame.rendering.desired_present_time_ns = desired;
+	c->frame.rendering.present_slop_ns = slop;
+	c->frame.rendering.predicted_display_time_ns = predicted;
+	u_wait_until(&c->base.sleeper, wake);
+	int64_t now = os_monotonic_get_ns();
+	comp_target_mark_wake_up(ct, c->frame.rendering.id, now);
+	comp_target_mark_begin(ct, c->frame.rendering.id, now);
+
+	uint64_t reuse_wait = 0, wsi_wait = 0;
+	ret = retire_frames(r, false, &reuse_wait);
+	if (ret != VK_SUCCESS) return ret;
+	uint32_t image;
+	ret = comp_target_acquire(ct, r->next_slot, &image, &wsi_wait);
+	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) return ret;
+	r->acquired_buffer = (int32_t)image;
+	if (ret != VK_SUCCESS) return ret; // The caller must reopen and rebind its render pass.
+	struct render_slot *slot = &r->slots[r->next_slot];
+	slot->start_ns = now;
+	slot->reuse_wait_ns = reuse_wait;
+	slot->wsi_wait_ns = wsi_wait;
+	slot->acquired_ns = os_monotonic_get_ns();
+	c->nr.frame = &slot->resources;
+	slot->gfx.r = &c->nr;
+	if (!render_gfx_begin(&slot->gfx)) return VK_ERROR_INITIALIZATION_FAILED;
+	*out = (struct vultra_direct_frame){
+	    .cmd = slot->resources.cmd,
+	    .framebuffer = r->rtr_array[image].framebuffer,
+	    .slot = r->next_slot,
+	    .image_index = image,
+	    .frame_id = c->frame.rendering.id,
+	    .predicted_display_ns = c->frame.rendering.predicted_display_time_ns,
+	    .display_period_ns = period,
+	};
+	return VK_SUCCESS;
+}
+
+VkResult
+comp_direct_frame_present(struct comp_renderer *r, uint32_t acquire_count, const VkSemaphore *acquires,
+                          uint32_t release_count, const VkSemaphore *releases)
+{
+	if (r->acquired_buffer < 0 || acquire_count >= VK_SEMAPHORE_LIST_MAX_COUNT ||
+	    release_count >= VK_SEMAPHORE_LIST_MAX_COUNT) return VK_ERROR_INITIALIZATION_FAILED;
+	struct comp_compositor *c = r->c;
+	struct render_slot *slot = &r->slots[r->next_slot];
+	if (!render_gfx_end(&slot->gfx)) return VK_ERROR_INITIALIZATION_FAILED;
+	VkResult ret = renderer_submit_queue(r, slot->resources.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	                                    acquire_count, acquires, release_count, releases);
+	if (ret != VK_SUCCESS) return ret;
+	slot->dispatched_ns = os_monotonic_get_ns();
+	ret = renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
+	                                      c->frame.rendering.present_slop_ns);
+	slot->presented_ns = slot->end_ns = os_monotonic_get_ns();
+	r->next_slot = (r->next_slot + 1) % r->slot_count;
+	comp_frame_clear_locked(&c->frame.rendering);
+	if (ret != VK_SUCCESS) return ret;
+	return comp_target_update_timings(c->target);
+}
+
+VkResult
+comp_direct_frame_drain(struct comp_renderer *r)
+{
+	return retire_frames(r, true, NULL);
+}
+
 
 void
 comp_renderer_add_debug_vars(struct comp_renderer *self)
