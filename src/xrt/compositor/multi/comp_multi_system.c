@@ -112,7 +112,7 @@ static xrt_result_t
 transfer_layers_locked(struct multi_system_compositor *msc,
                        int64_t display_time_ns,
                        int64_t system_frame_id,
-                       struct comp_layer_image_refs *refs)
+                       struct comp_layer_image_refs *refs, uint64_t *sessions)
 {
 	COMP_TRACE_MARKER();
 
@@ -233,6 +233,7 @@ transfer_layers_locked(struct multi_system_compositor *msc,
 			if (ret != XRT_SUCCESS) {
 				return ret;
 			}
+			if (sessions) sessions[layer_count - 1] = mc->session_id;
 			ret = submit_layer(xc, layer);
 			if (ret != XRT_SUCCESS) {
 				return ret;
@@ -458,7 +459,7 @@ multi_main_loop(struct multi_system_compositor *msc)
 
 		// Make sure that the clients doesn't go away while we transfer layers.
 		os_mutex_lock(&msc->list_and_timing_lock);
-		ret = transfer_layers_locked(msc, predicted_display_time_ns, frame_id, &frame_images);
+		ret = transfer_layers_locked(msc, predicted_display_time_ns, frame_id, &frame_images, NULL);
 		os_mutex_unlock(&msc->list_and_timing_lock);
 
 		if (ret == XRT_SUCCESS) {
@@ -665,6 +666,36 @@ system_compositor_get_view_config(struct xrt_system_compositor *xsc,
 	return msc->get_view_config_callback(msc->xcn, view_type, out_view_config);
 }
 
+xrt_result_t
+comp_multi_reserve_direct_projections(struct xrt_system_compositor *sys, struct xrt_compositor *client, uint32_t count)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(sys);
+	struct multi_compositor *mc = multi_compositor(client);
+	os_mutex_lock(&msc->list_and_timing_lock);
+	uint32_t reserved = count;
+	for (unsigned i = 0; i < ARRAY_SIZE(msc->clients); i++) {
+		if (msc->clients[i] && msc->clients[i] != mc) reserved += msc->clients[i]->reserved_projections;
+	}
+	xrt_result_t ret = XRT_SUCCESS;
+	if (reserved > COMP_MULTI_DIRECT_PROJECTIONS) ret = XRT_ERROR_LAYER_LIMIT_EXCEEDED;
+	else if (count > mc->reserved_projections) mc->reserved_projections = count;
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return ret;
+}
+
+xrt_result_t
+comp_multi_display_frame(struct xrt_system_compositor *system, int64_t id, int64_t display_ns,
+                         int64_t period_ns, struct comp_layer_image_refs *refs, uint64_t *sessions)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(system);
+	broadcast_timings_to_clients(msc, display_ns);
+	broadcast_timings_to_pacers(msc, display_ns, period_ns, display_ns - os_monotonic_get_ns());
+	os_mutex_lock(&msc->list_and_timing_lock);
+	xrt_result_t ret = transfer_layers_locked(msc, display_ns, id, refs, sessions);
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return ret;
+}
+
 static void
 system_compositor_destroy(struct xrt_system_compositor *xsc)
 {
@@ -713,7 +744,7 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
                                     struct u_pacing_app_factory *upaf,
                                     comp_multi_view_config_callback_func_t get_view_config_callback,
                                     const struct xrt_system_compositor_info *xsci,
-                                    bool do_warm_start,
+                                    enum comp_multi_clock clock, bool do_warm_start,
                                     struct xrt_system_compositor **out_xsysc)
 {
 	struct multi_system_compositor *msc = U_TYPED_CALLOC(struct multi_system_compositor);
@@ -729,6 +760,7 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 	msc->xmcc.notify_display_refresh_changed = system_compositor_notify_display_refresh_changed;
 	msc->base.xmcc = &msc->xmcc;
 	msc->base.info = *xsci;
+	msc->clock = clock;
 	msc->upaf = upaf;
 	msc->xcn = xcn;
 	msc->sessions.active_count = 0;
@@ -748,7 +780,7 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 		return XRT_ERROR_THREADING_INIT_FAILURE;
 	}
 
-	os_thread_helper_start(&msc->oth, thread_func, msc);
+	if (clock == COMP_MULTI_RENDER_THREAD) os_thread_helper_start(&msc->oth, thread_func, msc);
 
 	*out_xsysc = &msc->base;
 

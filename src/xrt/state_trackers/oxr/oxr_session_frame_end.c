@@ -1846,6 +1846,8 @@ oxr_session_frame_end(struct oxr_logger *log, struct oxr_session *sess, const Xr
 	}
 
 	xret = xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
+	if (xret == XRT_ERROR_LAYER_LIMIT_EXCEEDED)
+		return oxr_error(log, XR_ERROR_LAYER_LIMIT_EXCEEDED, "The active sessions exhausted the projection budget");
 	OXR_CHECK_XRET(log, sess, xret, xrt_comp_layer_commit);
 
 	sess->frame_id.begun = -1;

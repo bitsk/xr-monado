@@ -294,18 +294,19 @@ ipc_server_mainloop_poll(struct ipc_server *vs, struct ipc_server_mainloop *ml)
 	}
 }
 
-int
-ipc_server_mainloop_init(struct ipc_server_mainloop *ml, bool no_stdin)
+static int
+open_mainloop(struct ipc_server_mainloop *ml, bool no_stdin, bool install_signals)
 {
 	IPC_TRACE_MARKER();
 
+	ml->epoll_fd = ml->listen_socket = -1;
 	int ret = init_listen_socket(ml);
 	if (ret < 0) {
 		ipc_server_mainloop_deinit(ml);
 		return ret;
 	}
 
-	install_signal_handlers();
+	if (install_signals) install_signal_handlers();
 
 	ret = init_epoll(ml, no_stdin);
 	if (ret < 0) {
@@ -313,6 +314,18 @@ ipc_server_mainloop_init(struct ipc_server_mainloop *ml, bool no_stdin)
 		return ret;
 	}
 	return 0;
+}
+
+int
+ipc_server_mainloop_init(struct ipc_server_mainloop *ml, bool no_stdin)
+{
+	return open_mainloop(ml, no_stdin, true);
+}
+
+int
+ipc_server_mainloop_open_display_owner(struct ipc_server_mainloop *ml)
+{
+	return open_mainloop(ml, true, false);
 }
 
 void
@@ -323,7 +336,7 @@ ipc_server_mainloop_deinit(struct ipc_server_mainloop *ml)
 	if (ml == NULL) {
 		return;
 	}
-	if (ml->listen_socket > 0) {
+	if (ml->listen_socket >= 0) {
 		// Close socket on exit
 		close(ml->listen_socket);
 		ml->listen_socket = -1;
@@ -334,5 +347,8 @@ ipc_server_mainloop_deinit(struct ipc_server_mainloop *ml)
 			ml->socket_filename = NULL;
 		}
 	}
-	//! @todo close epoll_fd?
+	if (ml->epoll_fd >= 0) {
+		close(ml->epoll_fd);
+		ml->epoll_fd = -1;
+	}
 }

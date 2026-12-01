@@ -2,6 +2,7 @@
 // Qiyu HMD consumes the sole OEM body-pose stream; hardware belongs to device-io.
 #include "xrt/xrt_device.h"
 #include "math/m_api.h"
+#include "math/m_relation_history.h"
 #include "os/os_time.h"
 #include "util/u_device.h"
 #include "a081_optics.h"
@@ -14,13 +15,17 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+static const struct xrt_vec3 calibrated_ipd = {0.0634f, 0, 0}; // Stock svrapi_config IPD.
+
 struct a081 {
 	struct xrt_device base;
+	struct m_relation_history *history;
 	const struct qiyu_hmd_profile *profile;
 	pthread_mutex_t mutex;
 	pthread_t thread;
@@ -36,6 +41,8 @@ struct a081 {
 	uint64_t stream_packets, stock_pose_packets;
 };
 
+_Static_assert(offsetof(struct a081, base) == 0, "xrt_device must lead the A081 allocation");
+
 static bool read_text(const char *path, char *value, size_t size)
 {
 	FILE *f = fopen(path, "r");
@@ -50,6 +57,7 @@ static void reset_stream_tracking(struct a081 *d)
 {
 	pthread_mutex_lock(&d->mutex);
 	d->sample_time_ns = 0;
+	m_relation_history_clear(d->history);
 	memset(&d->stock_relation, 0, sizeof(d->stock_relation));
 	pthread_mutex_unlock(&d->mutex);
 }
@@ -98,6 +106,10 @@ static void *read_tracking_stream(void *ptr)
 			// The OEM high-rate estimator already carries its own IMU,
 			// visual corrections and quality. Publish one estimator rather
 			// than switching to a second filter on position-quality changes.
+			const int64_t stamp = (int64_t)packet.sample_monotonic_ns;
+			if (!valid || stamp <= d->sample_time_ns || stamp - d->sample_time_ns > 2 * d->frame_interval_ns)
+				m_relation_history_clear(d->history);
+			if (valid) m_relation_history_push(d->history, &relation, stamp);
 			d->stock_relation = relation;
 			if (before != relation.relation_flags)
 				U_LOG_I("A081_HEAD_STATE seq=%lu raw_valid=%d relation_flags=%u position_quality=%g",
@@ -191,8 +203,21 @@ static xrt_result_t get_views(struct xrt_device *d, const struct xrt_vec3 *eye_r
                      struct xrt_space_relation *head, struct xrt_fov *fovs, struct xrt_pose *poses)
 {
 	(void)eye_relation;
-	const struct xrt_vec3 calibrated_ipd = {0.0634f, 0, 0}; // Stock svrapi_config, not a measured current IPD.
 	return u_device_get_view_poses(d, &calibrated_ipd, at, view_type, count, head, fovs, poses);
+}
+
+static xrt_result_t
+get_recorded_stereo_views(struct xrt_device *xdev, int64_t at, struct xrt_space_relation *head, struct xrt_pose eyes[2])
+{
+	struct a081 *d = (struct a081 *)xdev;
+	enum m_relation_history_result result = m_relation_history_get(d->history, at, head);
+	if (result != M_RELATION_HISTORY_RESULT_EXACT && result != M_RELATION_HISTORY_RESULT_INTERPOLATED) {
+		*head = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
+		return XRT_SUCCESS;
+	}
+	a081_eye_center_relation(d->profile, head);
+	for (uint32_t i = 0; i < 2; i++) u_device_get_view_pose(&calibrated_ipd, i, &eyes[i]);
+	return XRT_SUCCESS;
 }
 
 static void destroy(struct xrt_device *xdev)
@@ -201,6 +226,7 @@ static void destroy(struct xrt_device *xdev)
 	atomic_store(&d->running, false);
 	if (d->started) pthread_join(d->thread, NULL);
 	U_LOG_I("A081 stopped: packets=%lu raw_pose_records=%lu", d->stream_packets, d->stock_pose_packets);
+	m_relation_history_destroy(&d->history);
 	pthread_mutex_destroy(&d->mutex);
 	u_device_free(xdev);
 }
@@ -240,6 +266,8 @@ struct xrt_device *a081_create(void)
 	xdev->supported.orientation_tracking = true; xdev->supported.position_tracking = true;
 	xdev->tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
 	xdev->update_inputs = u_device_noop_update_inputs;
+	m_relation_history_create(&d->history);
+	xdev->get_recorded_stereo_views = get_recorded_stereo_views;
 	xdev->get_tracked_pose = get_pose; xdev->get_view_poses = get_views;
 	xdev->get_visibility_mask = u_device_get_visibility_mask; xdev->destroy = destroy;
 	xdev->hmd->view_count = 2;

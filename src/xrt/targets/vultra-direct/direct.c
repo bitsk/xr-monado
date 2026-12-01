@@ -3,6 +3,11 @@
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_system.h"
 #include "xrt/xrt_space.h"
+#include "b_system.h"
+#include "server/ipc_server_interface.h"
+#include "multi/comp_multi_interface.h"
+#include "util/comp_render_helpers.h"
+#include <math.h>
 #include "main/comp_compositor.h"
 #include "math/m_api.h"
 
@@ -16,6 +21,14 @@ struct vultra_direct
 	struct xrt_system_devices *devices;
 	struct xrt_space_overseer *spaces;
 	struct comp_compositor *c;
+	VkCommandBuffer recording;
+	struct xrt_space_relation latched_head;
+	struct ipc_server *ipc;
+	struct xrt_system_compositor *clients;
+	struct comp_layer_image_refs frame_images;
+	struct vultra_direct_projection projections[XRT_MAX_LAYERS];
+	uint64_t sessions[XRT_MAX_LAYERS];
+
 };
 
 int32_t
@@ -56,9 +69,152 @@ fail:
 }
 
 int32_t
+vultra_direct_start_clients(struct vultra_direct *d)
+{
+	if (d->clients) return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t ret = comp_direct_create_clients(d->c, &d->clients);
+	if (ret != XRT_SUCCESS) return ret;
+	struct b_system *system = (struct b_system *)d->system;
+	b_system_fill_properties(system, d->c->xdev->str);
+	b_system_set_system_compositor(system, d->clients);
+	return ipc_server_open_display_owner(d->instance, d->system, d->devices, d->spaces, d->clients,
+	                                     comp_multi_reserve_direct_projections, &d->ipc);
+}
+
+static void
+projection_rect(const struct xrt_layer_data *layer, const struct xrt_sub_image *sub, float dst[4])
+{
+	struct xrt_normalized_rect rect;
+	set_post_transform_rect(layer, &sub->norm_rect, false, &rect);
+	dst[0] = rect.x; dst[1] = rect.y; dst[2] = rect.w; dst[3] = rect.h;
+}
+
+int32_t
+vultra_direct_projections(struct vultra_direct *d, const struct vultra_direct_projection **layers, uint32_t *count)
+{
+	if (!d->ipc || d->c->frame.rendering.id < 0) return XRT_ERROR_INVALID_ARGUMENT;
+	const struct comp_layer_accum *acc = &d->c->base.layer_accum;
+	for (uint32_t n = 0; n < acc->layer_count; n++) {
+		const struct comp_layer *l = &acc->layers[n];
+		const struct xrt_layer_data *data = &l->data;
+		const bool depth = data->type == XRT_LAYER_PROJECTION_DEPTH;
+		struct vultra_direct_projection *out = &d->projections[n];
+		*out = (struct vultra_direct_projection){
+		    .display_ns = data->timestamp, .session_id = d->sessions[n],
+		    .flags = ((data->flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT) ? VULTRA_PROJECTION_SOURCE_ALPHA : 0) |
+		             (is_layer_unpremultiplied(data) ? VULTRA_PROJECTION_STRAIGHT_ALPHA : 0) |
+		             (is_layer_view_space(data) ? VULTRA_PROJECTION_VIEW_SPACE : 0)};
+		for (uint32_t e = 0; e < 2; e++) {
+			const struct xrt_layer_projection_view_data *v = depth ? &data->depth.v[e] : &data->proj.v[e];
+			struct vultra_projection_eye *eye = &out->eyes[e];
+			struct xrt_pose pose = v->pose;
+			if (is_layer_view_space(data)) {
+				if (!(d->latched_head.relation_flags & XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT))
+					return XRT_ERROR_POSE_NOT_ACTIVE;
+				math_pose_transform(&d->latched_head.pose, &v->pose, &pose);
+			}
+			memcpy(eye->pose.orientation, &pose.orientation, sizeof(eye->pose.orientation));
+			memcpy(eye->pose.position, &pose.position, sizeof(eye->pose.position));
+			eye->tan_fov[0] = tanf(v->fov.angle_left); eye->tan_fov[1] = tanf(v->fov.angle_right);
+			eye->tan_fov[2] = tanf(v->fov.angle_up); eye->tan_fov[3] = tanf(v->fov.angle_down);
+			struct comp_swapchain *color = comp_swapchain(comp_layer_get_swapchain(l, e));
+			eye->color = get_image_view(&color->images[v->sub.image_index], data->flags, v->sub.array_index);
+			projection_rect(data, &v->sub, eye->color_rect);
+			if (depth) {
+				const struct xrt_layer_depth_data *z = &data->depth.d[e];
+				struct comp_swapchain *sc = comp_swapchain(comp_layer_get_depth_swapchain(l, e));
+				eye->depth = sc->images[z->sub.image_index].views.alpha[z->sub.array_index];
+				projection_rect(data, &z->sub, eye->depth_rect);
+				eye->min_depth = z->min_depth; eye->max_depth = z->max_depth;
+				eye->near_z = z->near_z; eye->far_z = z->far_z;
+			}
+		}
+	}
+	*layers = d->projections;
+	*count = acc->layer_count;
+	return XRT_SUCCESS;
+}
+
+static void
+transfer_projection_images(struct vultra_direct *d, bool acquire)
+{
+	struct vk_bundle *vk = &d->c->base.vk;
+	VkImageMemoryBarrier barriers[XRT_MAX_LAYERS * 2 * 2];
+	uint32_t count = 0;
+	for (unsigned i = 0; i < d->frame_images.count; i++) {
+		struct comp_swapchain *sc = comp_swapchain(d->frame_images.images[i].xsc);
+		VkImage image = sc->vkic.images[d->frame_images.images[i].index].handle;
+		bool duplicate = false;
+		for (uint32_t k = 0; k < count; k++) duplicate |= barriers[k].image == image;
+		if (duplicate) continue;
+		const uint32_t family = vk->main_queue->family_index;
+		barriers[count++] = (VkImageMemoryBarrier){
+		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		    .srcAccessMask = acquire ? 0 : VK_ACCESS_SHADER_READ_BIT,
+		    .dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0,
+		    .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		    .srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : family,
+		    .dstQueueFamilyIndex = acquire ? family : VK_QUEUE_FAMILY_EXTERNAL,
+		    .image = image,
+		    .subresourceRange = {vk_csci_get_barrier_aspect_mask(sc->vkic.info.format), 0, VK_REMAINING_MIP_LEVELS,
+		                         0, VK_REMAINING_ARRAY_LAYERS},
+		};
+	}
+	if (count)
+		vk->vkCmdPipelineBarrier(d->recording,
+		    acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		    acquire ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+		    0, 0, NULL, 0, NULL, count, barriers);
+}
+
+int32_t
 vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame)
 {
-	return comp_direct_frame_begin(d->c->r, frame);
+	if (d->ipc) {
+		xrt_result_t ret = ipc_server_poll_display_owner(d->ipc);
+		if (ret != XRT_SUCCESS) return ret;
+		comp_swapchain_shared_garbage_collect(&d->c->base.cscs);
+	}
+	int32_t ret = comp_direct_frame_begin(d->c->r, frame);
+	if (ret != VK_SUCCESS || !d->ipc) return ret;
+	d->latched_head.relation_flags = XRT_SPACE_RELATION_BITMASK_NONE;
+	d->recording = frame->cmd;
+	ret = comp_multi_display_frame(d->clients, frame->frame_id, frame->predicted_display_ns,
+	                               frame->display_period_ns, &d->frame_images, d->sessions);
+	if (ret == XRT_SUCCESS) transfer_projection_images(d, true);
+	return ret;
+}
+
+static void
+direct_world_eyes(const struct xrt_space_relation *head, const struct xrt_pose local[2],
+                  struct vultra_direct_pose eyes[2], uint32_t *flags)
+{
+	*flags = head->relation_flags;
+	const unsigned tracked = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
+	if ((*flags & tracked) == tracked) {
+		for (unsigned i = 0; i < 2; ++i) {
+			struct xrt_pose world;
+			math_pose_transform(&head->pose, &local[i], &world);
+			eyes[i] = (struct vultra_direct_pose){
+			    .orientation = {world.orientation.x, world.orientation.y, world.orientation.z, world.orientation.w},
+			    .position = {world.position.x, world.position.y, world.position.z},
+			};
+		}
+	}
+}
+
+int32_t
+vultra_direct_views_at(struct vultra_direct *d, int64_t at, struct vultra_direct_pose eyes[2], uint32_t *flags)
+{
+	struct xrt_device *xdev = d->c->xdev;
+	if (!xdev->get_recorded_stereo_views) return XRT_ERROR_INPUT_UNSUPPORTED;
+	struct xrt_space_relation head;
+	struct xrt_pose local[2];
+	xrt_result_t ret = xdev->get_recorded_stereo_views(xdev, at, &head, local);
+	if (ret != XRT_SUCCESS) return ret;
+	direct_world_eyes(&head, local, eyes, flags);
+	return XRT_SUCCESS;
 }
 
 int32_t
@@ -75,18 +231,8 @@ vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], 
 	                                            c->frame.rendering.predicted_display_time_ns, XRT_VIEW_TYPE_STEREO,
 	                                            2, &head, fovs, local);
 	if (ret != XRT_SUCCESS) return ret;
-	*flags = head.relation_flags;
-	const unsigned tracked = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
-	if ((*flags & tracked) == tracked) {
-		for (unsigned i = 0; i < 2; ++i) {
-			struct xrt_pose world;
-			math_pose_transform(&head.pose, &local[i], &world);
-			eyes[i] = (struct vultra_direct_pose){
-			    .orientation = {world.orientation.x, world.orientation.y, world.orientation.z, world.orientation.w},
-			    .position = {world.position.x, world.position.y, world.position.z},
-			};
-		}
-	}
+	d->latched_head = head;
+	direct_world_eyes(&head, local, eyes, flags);
 	return VK_SUCCESS;
 }
 
@@ -94,7 +240,10 @@ int32_t
 vultra_direct_present(struct vultra_direct *d, uint32_t acquire_count, const VkSemaphore *acquires,
                       uint32_t release_count, const VkSemaphore *releases)
 {
-	return comp_direct_frame_present(d->c->r, acquire_count, acquires, release_count, releases);
+	if (d->ipc) transfer_projection_images(d, false);
+	int32_t ret = comp_direct_frame_present(d->c->r, acquire_count, acquires, release_count, releases);
+	xrt_result_t release = comp_layer_image_refs_release(&d->frame_images);
+	return ret == VK_SUCCESS ? release : ret;
 }
 
 int32_t
@@ -106,7 +255,10 @@ vultra_direct_drain(struct vultra_direct *d)
 void
 vultra_direct_close(struct vultra_direct *d)
 {
-	if (d->c) d->c->base.base.base.destroy(&d->c->base.base.base);
+	if (d->ipc) ipc_server_close_display_owner(d->ipc);
+	if (comp_layer_image_refs_release(&d->frame_images) != XRT_SUCCESS) abort();
+	if (d->clients) xrt_syscomp_destroy(&d->clients);
+	else if (d->c) d->c->base.base.base.destroy(&d->c->base.base.base);
 	xrt_space_overseer_destroy(&d->spaces);
 	xrt_system_devices_destroy(&d->devices);
 	xrt_system_destroy(&d->system);

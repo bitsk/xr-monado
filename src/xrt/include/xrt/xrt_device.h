@@ -613,6 +613,10 @@ struct xrt_device
 	 *                         (Caution: Even if you have eye tracking, you
 	 *                         won't use eye orientation here!)
 	 */
+	/** Optional calibrated stereo views bracketed by real samples. Never extrapolates. */
+	xrt_result_t (*get_recorded_stereo_views)(struct xrt_device *xdev, int64_t at_timestamp_ns,
+	                                           struct xrt_space_relation *head, struct xrt_pose eyes[2]);
+
 	xrt_result_t (*get_view_poses)(struct xrt_device *xdev,
 	                               const struct xrt_vec3 *default_eye_relation,
 	                               int64_t at_timestamp_ns,

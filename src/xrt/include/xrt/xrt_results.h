@@ -267,4 +267,6 @@ typedef enum xrt_result
 	 * The specified @ref xrt_view_type was unsupported by the callee.
 	 */
 	XRT_ERROR_UNSUPPORTED_VIEW_TYPE = -44,
+
+	XRT_ERROR_LAYER_LIMIT_EXCEEDED = -45,
 } xrt_result_t;

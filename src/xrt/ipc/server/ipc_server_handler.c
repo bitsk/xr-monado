@@ -1180,6 +1180,10 @@ submit_slot_layers(volatile struct ipc_client_state *ics, struct ipc_layer_slot 
 	if (slot->layer_count > ARRAY_SIZE(slot->layers)) {
 		return XRT_ERROR_INVALID_ARGUMENT;
 	}
+	if (ics->server->reserve_projections) {
+		xrt_result_t reserve = ics->server->reserve_projections(ics->server->xsysc, xc, slot->layer_count);
+		if (reserve != XRT_SUCCESS) return reserve;
+	}
 	xrt_result_t ret = xrt_comp_layer_begin(xc, &slot->data);
 	if (ret != XRT_SUCCESS) {
 		return ret;

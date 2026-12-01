@@ -108,6 +108,8 @@ struct multi_compositor
 {
 	struct xrt_compositor_native base;
 
+	uint64_t session_id;
+	uint32_t reserved_projections;
 	// Client info.
 	struct xrt_session_info xsi;
 
@@ -329,6 +331,8 @@ struct multi_system_compositor
 {
 	//! Base interface.
 	struct xrt_system_compositor base;
+	enum comp_multi_clock clock;
+	uint64_t last_session_id;
 
 	comp_multi_view_config_callback_func_t get_view_config_callback;
 

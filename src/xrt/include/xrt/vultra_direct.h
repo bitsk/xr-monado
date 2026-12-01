@@ -53,6 +53,31 @@ struct vultra_direct_pose
 	float position[3];
 };
 
+enum vultra_projection_flags {
+	VULTRA_PROJECTION_SOURCE_ALPHA = 1u,
+	VULTRA_PROJECTION_STRAIGHT_ALPHA = 2u,
+	VULTRA_PROJECTION_VIEW_SPACE = 4u, // Submission space. Returned poses are always in tracking origin.
+};
+struct vultra_projection_eye {
+	struct vultra_direct_pose pose;
+	float tan_fov[4]; // left, right, up, down
+	VkImageView color, depth; // 2D slice in SHADER_READ_ONLY_OPTIMAL. Depth may be null.
+	float color_rect[4], depth_rect[4]; // signed normalized x, y, width, height (including flip)
+	float min_depth, max_depth, near_z, far_z;
+};
+struct vultra_direct_projection {
+	int64_t display_ns;
+	uint64_t session_id;
+	uint32_t flags;
+	struct vultra_projection_eye eyes[2];
+};
+// Start the normal OpenXR IPC endpoint on the existing physical device and graphics queue.
+int32_t
+vultra_direct_start_clients(struct vultra_direct *d);
+// CPU array valid throughout this acquired frame. Its VkImageViews remain alive through GPU completion.
+int32_t
+vultra_direct_projections(struct vultra_direct *d, const struct vultra_direct_projection **layers, uint32_t *count);
+
 // All handles are borrowed. Use one render thread throughout. KMS requires the DMA-BUF
 // import extensions. XCB is an explicitly selected host validation target.
 int32_t
@@ -67,6 +92,12 @@ vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame);
 // are written only when the driver provides a valid tracked orientation.
 int32_t
 vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], uint32_t *relation_flags);
+
+// Camera capture time in CLOCK_MONOTONIC. Only exact or interpolated recorded samples
+// supply tracking flags. Unsupported devices return an error; insufficient history gives flags=0.
+int32_t
+vultra_direct_views_at(struct vultra_direct *d, int64_t monotonic_ns, struct vultra_direct_pose eyes[2],
+                       uint32_t *relation_flags);
 
 // cmd is recording outside of any render pass. The caller records one graphics pass
 // into frame.framebuffer before present. Optional binary sync-file semaphores

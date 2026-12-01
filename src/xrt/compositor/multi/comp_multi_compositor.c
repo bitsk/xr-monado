@@ -669,6 +669,9 @@ push_layer(struct multi_compositor *mc,
            struct xrt_swapchain **depth,
            const struct xrt_layer_data *data)
 {
+	if (mc->msc->clock == COMP_MULTI_DISPLAY_OWNER &&
+	    ((data->type != XRT_LAYER_PROJECTION && data->type != XRT_LAYER_PROJECTION_DEPTH) || data->view_count != 2))
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	struct multi_layer_slot *slot = &mc->progress;
 	if (xdev == NULL || slot->layer_count >= ARRAY_SIZE(slot->layers)) {
 		return XRT_ERROR_INVALID_ARGUMENT;
@@ -967,6 +970,7 @@ multi_compositor_create(struct multi_system_compositor *msc,
 		if (mc->msc->clients[i] != NULL) {
 			continue;
 		}
+		mc->session_id = ++msc->last_session_id;
 		mc->msc->clients[i] = mc;
 		break;
 	}

@@ -1105,6 +1105,93 @@ compositor_get_view_config(struct xrt_compositor_native *xcn,
 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 }
 
+static void
+compositor_client_info(struct comp_compositor *c, struct xrt_device *xdev, enum xrt_view_type view_type,
+                       uint32_t view_count, double scale, struct xrt_system_compositor_info *sys_info)
+{
+	struct xrt_compositor_info *info = &c->base.base.base.info;
+
+
+	/*
+	 * Formats.
+	 */
+
+	struct comp_vulkan_formats formats = {0};
+	comp_vulkan_formats_check(get_vk(c), &formats);
+	comp_vulkan_formats_copy_to_info(&formats, info);
+	comp_vulkan_formats_log(c->settings.log_level, &formats);
+
+
+	/*
+	 * Rest of info.
+	 */
+
+
+
+	// Required by OpenXR spec (minimum 16).
+	sys_info->max_layers = render_max_layers_capable( //
+	    get_vk(c),                                    //
+	    c->settings.use_compute,                      //
+	    XRT_MAX_LAYERS);                              //
+	sys_info->compositor_vk_deviceUUID = c->settings.selected_gpu_deviceUUID;
+	sys_info->client_vk_deviceUUID = c->settings.client_gpu_deviceUUID;
+	sys_info->client_d3d_deviceLUID = c->settings.client_gpu_deviceLUID;
+	sys_info->client_d3d_deviceLUID_valid = c->settings.client_gpu_deviceLUID_valid;
+	// @note If timewarp is disabled this is not supported.
+	sys_info->supports_fov_mutable = true;
+
+	// clang-format off
+	for (uint32_t i = 0; i < view_count; ++i) {
+		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
+		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
+		uint32_t w_2 = xdev->hmd->views[i].display.w_pixels * 2;
+		uint32_t h_2 = xdev->hmd->views[i].display.h_pixels * 2;
+
+		c->view_configs[0].views[i].recommended.width_pixels  = w;
+		c->view_configs[0].views[i].recommended.height_pixels = h;
+		c->view_configs[0].views[i].recommended.sample_count  = 1;
+		c->view_configs[0].views[i].max.width_pixels          = w_2;
+		c->view_configs[0].views[i].max.height_pixels         = h_2;
+		c->view_configs[0].views[i].max.sample_count          = 1;
+	}
+	// clang-format on
+	c->view_configs[0].view_type = view_type;
+	c->view_configs[0].view_count = view_count;
+	sys_info->view_types[0] = c->view_configs[0].view_type;
+	c->view_config_count = sys_info->view_type_count = 1; // Only one view config for now.
+
+	// If we can add e.g. video pass-through capabilities, we may need to change (augment) this list.
+	// Just copying it directly right now.
+	assert(xdev->hmd->blend_mode_count <= XRT_MAX_DEVICE_BLEND_MODES);
+	assert(xdev->hmd->blend_mode_count != 0);
+	assert(xdev->hmd->blend_mode_count <= ARRAY_SIZE(sys_info->supported_blend_modes));
+	for (size_t i = 0; i < xdev->hmd->blend_mode_count; ++i) {
+		assert(u_verify_blend_mode_valid(xdev->hmd->blend_modes[i]));
+		sys_info->supported_blend_modes[i] = xdev->hmd->blend_modes[i];
+	}
+	sys_info->supported_blend_mode_count = (uint8_t)xdev->hmd->blend_mode_count;
+
+}
+
+xrt_result_t
+comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_compositor **out)
+{
+	struct xrt_system_compositor_info info = {0};
+	compositor_client_info(c, c->xdev, XRT_VIEW_TYPE_STEREO, 2, c->settings.viewport_scale, &info);
+	info.max_layers = COMP_MULTI_DIRECT_PROJECTIONS;
+	info.refresh_rate_count = 1;
+	info.refresh_rates_hz[0] = 1.0f / time_ns_to_s(c->frame_interval_ns);
+	c->base.base.base.get_display_refresh_rate = compositor_get_display_refresh_rate;
+	c->base.base.base.request_display_refresh_rate = compositor_request_display_refresh_rate;
+	struct u_pacing_app_factory *pacer = NULL;
+	xrt_result_t ret = u_pa_factory_create(&pacer);
+	if (ret != XRT_SUCCESS) return ret;
+	ret = comp_multi_create_system_compositor(&c->base.base, pacer, compositor_get_view_config, &info,
+	                                          COMP_MULTI_DISPLAY_OWNER, false, out);
+	if (ret != XRT_SUCCESS) u_paf_destroy(&pacer);
+	return ret;
+}
+
 struct comp_compositor *
 comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation)
 {
@@ -1260,68 +1347,9 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	 * remember to update the GL client as well.
 	 */
 
-	struct xrt_compositor_info *info = &c->base.base.base.info;
-
-
-	/*
-	 * Formats.
-	 */
-
-	struct comp_vulkan_formats formats = {0};
-	comp_vulkan_formats_check(get_vk(c), &formats);
-	comp_vulkan_formats_copy_to_info(&formats, info);
-	comp_vulkan_formats_log(c->settings.log_level, &formats);
-
-
-	/*
-	 * Rest of info.
-	 */
-
 	struct xrt_system_compositor_info sys_info_storage = {0};
 	struct xrt_system_compositor_info *sys_info = &sys_info_storage;
-
-	// Required by OpenXR spec (minimum 16).
-	sys_info->max_layers = render_max_layers_capable( //
-	    get_vk(c),                                    //
-	    c->settings.use_compute,                      //
-	    XRT_MAX_LAYERS);                              //
-	sys_info->compositor_vk_deviceUUID = c->settings.selected_gpu_deviceUUID;
-	sys_info->client_vk_deviceUUID = c->settings.client_gpu_deviceUUID;
-	sys_info->client_d3d_deviceLUID = c->settings.client_gpu_deviceLUID;
-	sys_info->client_d3d_deviceLUID_valid = c->settings.client_gpu_deviceLUID_valid;
-	// @note If timewarp is disabled this is not supported.
-	sys_info->supports_fov_mutable = true;
-
-	// clang-format off
-	for (uint32_t i = 0; i < view_count; ++i) {
-		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
-		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
-		uint32_t w_2 = xdev->hmd->views[i].display.w_pixels * 2;
-		uint32_t h_2 = xdev->hmd->views[i].display.h_pixels * 2;
-
-		c->view_configs[0].views[i].recommended.width_pixels  = w;
-		c->view_configs[0].views[i].recommended.height_pixels = h;
-		c->view_configs[0].views[i].recommended.sample_count  = 1;
-		c->view_configs[0].views[i].max.width_pixels          = w_2;
-		c->view_configs[0].views[i].max.height_pixels         = h_2;
-		c->view_configs[0].views[i].max.sample_count          = 1;
-	}
-	// clang-format on
-	c->view_configs[0].view_type = view_type;
-	c->view_configs[0].view_count = view_count;
-	sys_info->view_types[0] = c->view_configs[0].view_type;
-	c->view_config_count = sys_info->view_type_count = 1; // Only one view config for now.
-
-	// If we can add e.g. video pass-through capabilities, we may need to change (augment) this list.
-	// Just copying it directly right now.
-	assert(xdev->hmd->blend_mode_count <= XRT_MAX_DEVICE_BLEND_MODES);
-	assert(xdev->hmd->blend_mode_count != 0);
-	assert(xdev->hmd->blend_mode_count <= ARRAY_SIZE(sys_info->supported_blend_modes));
-	for (size_t i = 0; i < xdev->hmd->blend_mode_count; ++i) {
-		assert(u_verify_blend_mode_valid(xdev->hmd->blend_modes[i]));
-		sys_info->supported_blend_modes[i] = xdev->hmd->blend_modes[i];
-	}
-	sys_info->supported_blend_mode_count = (uint8_t)xdev->hmd->blend_mode_count;
+	compositor_client_info(c, xdev, view_type, view_count, scale, sys_info);
 
 	u_var_add_root(c, "Compositor", true);
 
@@ -1382,7 +1410,7 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	}
 
 	xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config, sys_info,
-	                                           !c->deferred_surface, out_xsysc);
+	                                           COMP_MULTI_RENDER_THREAD, !c->deferred_surface, out_xsysc);
 	if (xret == XRT_SUCCESS) {
 		return xret;
 	}

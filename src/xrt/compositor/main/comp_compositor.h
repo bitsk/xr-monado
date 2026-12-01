@@ -240,6 +240,9 @@ comp_compositor(struct xrt_compositor *xc)
 	}
 
 
+xrt_result_t
+comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_compositor **out);
+
 struct comp_compositor *
 comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation);
 

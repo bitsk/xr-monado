@@ -612,5 +612,5 @@ sdl_compositor_create_system(struct sdl_program *sp, struct xrt_system_composito
 	assert(xret == XRT_SUCCESS && upaf != NULL);
 
 	return comp_multi_create_system_compositor(&sp->c.base.base, upaf, sdl_compositor_get_view_config,
-	                                           &sp->c.sys_info, false, out_xsysc);
+	                                           &sp->c.sys_info, COMP_MULTI_RENDER_THREAD, false, out_xsysc);
 }
