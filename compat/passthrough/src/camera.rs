@@ -3,7 +3,7 @@
 //! opens V4L2, changes a sensor, or depends on the debug server or browser.
 use crate::gpu::{Buffer, Gpu};
 use crate::renderer::{colour_range, image_barrier};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use ash::vk;
 use serde::Deserialize;
 use std::{
@@ -15,14 +15,17 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
 };
 
 const MAX_AGE_NS: u64 = 150_000_000;
+fn fresh(stamp: u64, start: u64, now: u64) -> bool {
+    stamp > 0 && stamp >= start && stamp <= now && now - stamp < MAX_AGE_NS
+}
 const MAX_POSE_GAP_NS: u64 = 40_000_000;
 const RADIAL_LUT_INTERVALS: usize = 1024;
 
@@ -192,8 +195,12 @@ fn load_config() -> Result<Config> {
     let Some(path) = std::env::var_os("XROS_PASSTHROUGH_CONFIG") else {
         anyhow::bail!("XROS_PASSTHROUGH_CONFIG is not configured");
     };
-    let config: Config =
-        serde_json::from_reader(File::open(path).context("open passthrough configuration")?)?;
+    let file = File::open(path).context("open passthrough configuration")?;
+    parse_config(file)
+}
+
+fn parse_config(file: File) -> Result<Config> {
+    let config: Config = serde_json::from_reader(file).context("parse passthrough calibration")?;
     ensure!(
         config.schema == "org.openkylin.xr.passthrough"
             && config.version == 2
@@ -258,13 +265,28 @@ struct WorkerStats {
 }
 // Multiple visible layers may request the owner's two IMX streams. Closing
 // the directory descriptor releases this reader's request even after a crash.
-fn request_stereo(directory: &Path) -> Option<File> {
-    let file = OpenOptions::new()
+fn shared_lock(file: &File) -> Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return Ok(false);
+    }
+    Err(error).context("lock QSP1 snapshot")
+}
+
+fn request_stereo(directory: &Path) -> Result<Option<File>> {
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(directory)
-        .ok()?;
-    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0).then_some(file)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("open QSP1 request directory"),
+    };
+    Ok(shared_lock(&file)?.then_some(file))
 }
 
 fn snapshot(
@@ -273,68 +295,76 @@ fn snapshot(
     previous: Option<&Frame>,
     width: usize,
     height: usize,
-) -> Option<Frame> {
-    let started = now_ns();
+) -> Result<Option<Frame>> {
     let max_stride = (width * 2 * 5 / 4).div_ceil(256) * 256;
-    // Inspect only the small headers first. Keep a shared lock solely on the
-    // newest candidate; no full-image decoding is performed under that lock.
+    // Inspect small headers under a nonblocking lock. Read just the newest image.
     let mut selected: Option<(File, u64, u64, u64, usize, usize)> = None;
     for index in 0..3 {
-        let mut f = match OpenOptions::new()
+        let mut file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(directory.join(format!("slot{slot}.{index}.raw")))
         {
-            Ok(f) => f,
-            Err(_) => continue,
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("open QSP1 slot {slot} index {index}"));
+            }
         };
-        let meta = match f.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.is_file()
-            || meta.uid() != 0
-            || meta.mode() & 0o022 != 0
-            || unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
-        {
+        if !shared_lock(&file)? {
+            continue;
+        }
+        let meta = file.metadata().context("read QSP1 snapshot metadata")?;
+        ensure!(
+            meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
+            "QSP1 slot {slot} index {index} must be a root-owned regular file"
+        );
+        if meta.len() == 0 {
             continue;
         }
         let mut header = [0u8; 64];
-        if f.read_exact(&mut header).is_err() {
-            continue;
-        }
-        let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
-        let wide = |at| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+        file.read_exact(&mut header).context("read QSP1 header")?;
+        let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().expect("QSP1 word"));
+        let wide = |at| u64::from_le_bytes(header[at..at + 8].try_into().expect("QSP1 timestamp"));
         let (stride, bytes) = (word(16) as usize, word(28) as usize);
         let (generation, sequence, received) = (wide(32), wide(40), wide(48));
-        if word(0) != 0x31505351
-            || word(4) != 1
-            || word(8) as usize != width * 2
-            || word(12) as usize != height * 2
-            || word(20) != u32::from_le_bytes(*b"pRAA")
-            || word(24) != slot
-            || !(width * 2 * 5 / 4..=max_stride).contains(&stride)
-            || bytes != stride * height * 2
-            || meta.len() != 64 + bytes as u64
-            || received > started
-            || started.saturating_sub(received) >= MAX_AGE_NS
-            || previous.is_some_and(|p| p.generation == generation && p.sequence >= sequence)
-            || selected.as_ref().is_some_and(|p| p.3 >= received)
+        ensure!(
+            word(0) == 0x31505351
+                && word(4) == 1
+                && word(8) as usize == width * 2
+                && word(12) as usize == height * 2
+                && word(20) == u32::from_le_bytes(*b"pRAA")
+                && word(24) == slot
+                && (width * 2 * 5 / 4..=max_stride).contains(&stride)
+                && bytes == stride * height * 2
+                && meta.len() == 64 + bytes as u64,
+            "malformed QSP1 slot {slot} index {index}"
+        );
+        if !fresh(received, 0, now_ns())
+            || previous.is_some_and(|previous| {
+                previous.generation == generation && previous.sequence >= sequence
+            })
+            || selected
+                .as_ref()
+                .is_some_and(|selected| selected.3 >= received)
         {
             continue;
         }
-        selected = Some((f, generation, sequence, received, stride, bytes));
+        selected = Some((file, generation, sequence, received, stride, bytes));
     }
-    let (mut f, generation, sequence, received, stride, bytes) = selected?;
+    let Some((mut file, generation, sequence, received, stride, bytes)) = selected else {
+        return Ok(None);
+    };
     let mut raw = vec![0u8; bytes];
-    f.read_exact(&mut raw).ok()?;
-    Some(Frame {
+    file.read_exact(&mut raw)
+        .context("read newest QSP1 pixels")?;
+    Ok(Some(Frame {
         generation,
         sequence,
         received,
         stride,
         raw,
-    })
+    }))
 }
 
 fn accumulate_colour_samples(
@@ -377,12 +407,14 @@ pub struct Passthrough {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     sampler: vk::Sampler,
-    staging: Buffer,
+    staging: Vec<Buffer>,
     _calibration: Buffer,
     latest: Arc<Mutex<Option<Stereo>>>,
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
+    visible_start: Arc<AtomicU64>,
+    requested: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
     received: [u64; 2],
     initialized: bool,
     uploaded_frames: u64,
@@ -397,7 +429,7 @@ pub struct Passthrough {
     compute_pipeline: vk::Pipeline,
     compute_set_layout: vk::DescriptorSetLayout,
     compute_pool: vk::DescriptorPool,
-    compute_set: vk::DescriptorSet,
+    compute_sets: Vec<vk::DescriptorSet>,
     uploaded_ids: [(u64, u64); 2],
     uploaded_distinct: [u64; 2],
     submitted_ids: [(u64, u64); 2],
@@ -409,13 +441,46 @@ pub struct Passthrough {
     motion_compensation: MotionCompensation,
     pose_history: PoseHistory,
     camera_from_view: [[[f32; 3]; 3]; 2],
+    intrinsics: [[f32; 4]; 2],
+    distortion: [[f32; 4]; 2],
     compensated: [bool; 2],
     correction_degrees: [f32; 2],
     compensated_render_frames: u64,
 }
 impl Passthrough {
     pub fn from_environment(gpu: Rc<Gpu>, descriptor: vk::DescriptorSet) -> Result<Option<Self>> {
-        let config = load_config()?;
+        Self::new(gpu, load_config()?, Some(descriptor), 1).map(Some)
+    }
+
+    pub fn from_system_file(gpu: Rc<Gpu>, path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .context("open direct passthrough calibration")?;
+        let metadata = file
+            .metadata()
+            .context("direct passthrough calibration metadata")?;
+        ensure!(
+            metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+            "direct passthrough calibration must be a root-owned regular file"
+        );
+        let config = parse_config(file)?;
+        let dir = std::fs::symlink_metadata(&config.directory)
+            .context("stat direct QSP1 snapshot directory")?;
+        ensure!(
+            dir.is_dir() && dir.uid() == 0 && dir.mode() & 0o022 == 0,
+            "direct QSP1 snapshots require a root-owned directory"
+        );
+        Self::new(gpu, config, None, 2)
+    }
+
+    fn new(
+        gpu: Rc<Gpu>,
+        config: Config,
+        descriptor: Option<vk::DescriptorSet>,
+        slots: usize,
+    ) -> Result<Self> {
         let width = config.source_size[0] as usize / 2;
         let height = config.source_size[1] as usize / 2;
         let mut coefficients = Vec::<f32>::new();
@@ -443,12 +508,15 @@ impl Passthrough {
         coefficients.extend([width as f32, height as f32, 0., 0.]);
         let row_capacity = (width * 2 * 5 / 4).div_ceil(256) * 256;
         let plane_bytes = row_capacity * height * 2;
-        let staging = Buffer::host(
-            gpu.clone(),
-            (plane_bytes * 2) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-        )?;
-        staging.write(&vec![0; plane_bytes * 2])?;
+        let staging = (0..slots)
+            .map(|_| {
+                Buffer::host(
+                    Rc::clone(&gpu),
+                    (plane_bytes * 2) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut calibration_data = coefficients.clone();
         for eye in &config.eyes {
             for value in radial_lut(eye.distortion) {
@@ -478,6 +546,8 @@ impl Passthrough {
             stop: Arc::new(AtomicBool::new(false)),
             // Only a submitted alpha-blend frame may request the camera streams.
             visible: Arc::new(AtomicBool::new(false)),
+            visible_start: Arc::new(AtomicU64::new(0)),
+            requested: Arc::new(AtomicBool::new(false)),
             worker: None,
             received: [0; 2],
             initialized: false,
@@ -493,7 +563,7 @@ impl Passthrough {
             compute_pipeline: vk::Pipeline::null(),
             compute_set_layout: vk::DescriptorSetLayout::null(),
             compute_pool: vk::DescriptorPool::null(),
-            compute_set: vk::DescriptorSet::null(),
+            compute_sets: Vec::new(),
             uploaded_ids: [(0, 0); 2],
             uploaded_distinct: [0; 2],
             submitted_ids: [(0, 0); 2],
@@ -505,6 +575,8 @@ impl Passthrough {
             motion_compensation: config.motion_compensation,
             pose_history: PoseHistory::default(),
             camera_from_view: config.eyes.each_ref().map(|eye| eye.camera_from_view),
+            intrinsics: config.eyes.each_ref().map(|eye| eye.intrinsics),
+            distortion: config.eyes.each_ref().map(|eye| eye.distortion),
             compensated: [false; 2],
             correction_degrees: [0.; 2],
             compensated_render_frames: 0,
@@ -554,57 +626,66 @@ impl Passthrough {
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE),
                 None,
             )?;
-            d.update_descriptor_sets(
-                &[
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(descriptor)
-                        .dst_binding(3)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&[vk::DescriptorImageInfo::default()
-                            .sampler(p.sampler)
-                            .image_view(p.view)
-                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(descriptor)
-                        .dst_binding(4)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&[vk::DescriptorBufferInfo::default()
-                            .buffer(p._calibration.handle)
-                            .range(p._calibration.size)]),
-                ],
-                &[],
-            );
+            if let Some(descriptor) = descriptor {
+                d.update_descriptor_sets(
+                    &[
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(descriptor)
+                            .dst_binding(3)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&[vk::DescriptorImageInfo::default()
+                                .sampler(p.sampler)
+                                .image_view(p.view)
+                                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(descriptor)
+                            .dst_binding(4)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&[vk::DescriptorBufferInfo::default()
+                                .buffer(p._calibration.handle)
+                                .range(p._calibration.size)]),
+                    ],
+                    &[],
+                );
+            }
         }
         p.create_decoder()?;
         let latest = p.latest.clone();
         let stop = p.stop.clone();
         let stats = p.stats.clone();
-        let visible = p.visible.clone();
-        p.worker = Some(thread::spawn(move || {
+        let visible = Arc::clone(&p.visible);
+        let visible_start = Arc::clone(&p.visible_start);
+        let requested = Arc::clone(&p.requested);
+        p.worker = Some(thread::spawn(move || -> Result<()> {
             let mut frames: [Option<Arc<Frame>>; 2] = [None, None];
             let mut gains = config.colour_gain;
             let mut next_balance = 0;
             let mut request = None;
             while !stop.load(Ordering::Acquire) {
                 if !visible.load(Ordering::Acquire) {
-                    if request.take().is_some() {
-                        frames = [None, None];
-                        if let Ok(mut target) = latest.lock() {
-                            *target = None;
-                        }
-                    }
+                    drop(request.take());
+                    requested.store(false, Ordering::Release);
+                    frames = [None, None];
+                    *latest.lock().expect("QSP1 producer mailbox") = None;
                     thread::park();
                     continue;
                 }
+                let active_since = visible_start.load(Ordering::Acquire);
                 if request.is_none() {
-                    request = request_stereo(&config.directory);
+                    request = request_stereo(&config.directory)?;
                     if request.is_none() {
                         thread::sleep(std::time::Duration::from_millis(30));
                         continue;
                     }
+                    requested.store(true, Ordering::Release);
                 }
                 let mut changed = false;
                 for eye in 0..2 {
+                    if !visible.load(Ordering::Acquire)
+                        || visible_start.load(Ordering::Acquire) != active_since
+                    {
+                        break;
+                    }
                     let started = now_ns();
                     if let Some(f) = snapshot(
                         &config.directory,
@@ -612,7 +693,7 @@ impl Passthrough {
                         frames[eye].as_deref(),
                         width,
                         height,
-                    ) {
+                    )? {
                         stats.reads[eye].fetch_add(1, Ordering::Relaxed);
                         stats.cpu_ns[eye]
                             .fetch_add(now_ns().saturating_sub(started), Ordering::Relaxed);
@@ -623,7 +704,7 @@ impl Passthrough {
                 if changed
                     && frames.iter().all(|f| {
                         f.as_ref()
-                            .is_some_and(|f| now_ns().saturating_sub(f.received) < MAX_AGE_NS)
+                            .is_some_and(|f| fresh(f.received, active_since, now_ns()))
                     })
                 {
                     let now = now_ns();
@@ -653,24 +734,23 @@ impl Passthrough {
                             }
                         }
                     }
-                    if let Ok(mut target) = latest.lock() {
-                        *target = Some(Stereo {
-                            frames: [
-                                frames[0].as_ref().unwrap().clone(),
-                                frames[1].as_ref().unwrap().clone(),
-                            ],
-                            gains,
-                        });
-                    }
+                    *latest.lock().expect("QSP1 producer mailbox") = Some(Stereo {
+                        frames: [
+                            Arc::clone(frames[0].as_ref().expect("fresh left frame")),
+                            Arc::clone(frames[1].as_ref().expect("fresh right frame")),
+                        ],
+                        gains,
+                    });
                 }
                 thread::sleep(Duration::from_millis(2));
             }
+            Ok(())
         }));
         eprintln!(
             "XR_PASSTHROUGH=enabled SOURCE=QSP1 SIZE={}x{} STEREO=left4,right5 DECODE=GPU-RAW10 COLOUR=black-subtracted-linear GEOMETRY=OEM-camera-body-rotation",
             width, height
         );
-        Ok(Some(p))
+        Ok(p)
     }
     fn create_decoder(&mut self) -> Result<()> {
         unsafe {
@@ -690,45 +770,49 @@ impl Passthrough {
                 ]),
                 None,
             )?;
+            let slots = self.staging.len() as u32;
             self.compute_pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(slots)
                     .pool_sizes(&[
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::STORAGE_BUFFER,
-                            descriptor_count: 1,
+                            descriptor_count: slots,
                         },
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::STORAGE_IMAGE,
-                            descriptor_count: 1,
+                            descriptor_count: slots,
                         },
                     ]),
                 None,
             )?;
-            self.compute_set = d.allocate_descriptor_sets(
+            let layouts = vec![self.compute_set_layout; slots as usize];
+            self.compute_sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.compute_pool)
-                    .set_layouts(&[self.compute_set_layout]),
-            )?[0];
-            d.update_descriptor_sets(
-                &[
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.compute_set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&[vk::DescriptorBufferInfo::default()
-                            .buffer(self.staging.handle)
-                            .range(self.staging.size)]),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.compute_set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&[vk::DescriptorImageInfo::default()
-                            .image_view(self.view)
-                            .image_layout(vk::ImageLayout::GENERAL)]),
-                ],
-                &[],
-            );
+                    .set_layouts(&layouts),
+            )?;
+            for (&set, staging) in self.compute_sets.iter().zip(&self.staging) {
+                d.update_descriptor_sets(
+                    &[
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&[vk::DescriptorBufferInfo::default()
+                                .buffer(staging.handle)
+                                .range(staging.size)]),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(&[vk::DescriptorImageInfo::default()
+                                .image_view(self.view)
+                                .image_layout(vk::ImageLayout::GENERAL)]),
+                    ],
+                    &[],
+                );
+            }
             self.compute_layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&[self.compute_set_layout])
@@ -788,21 +872,21 @@ impl Passthrough {
     }
     pub fn set_visible(&self, visible: bool) {
         if self.visible.load(Ordering::Relaxed) != visible {
-            self.visible.store(visible, Ordering::Release);
             if visible {
-                if let Some(worker) = &self.worker {
-                    worker.thread().unpark();
-                }
+                self.visible_start.store(now_ns(), Ordering::Release);
+            }
+            self.visible.store(visible, Ordering::Release);
+            if let Some(worker) = &self.worker {
+                worker.thread().unpark();
             }
         }
     }
     pub fn active(&self) -> bool {
-        self.visible.load(Ordering::Relaxed)
+        let now = now_ns();
+        let start = self.visible_start.load(Ordering::Acquire);
+        self.visible.load(Ordering::Acquire)
             && self.initialized
-            && self
-                .received
-                .iter()
-                .all(|t| *t > 0 && now_ns().saturating_sub(*t) < MAX_AGE_NS)
+            && self.received.iter().all(|&stamp| fresh(stamp, start, now))
     }
     pub fn submitted(&mut self, active: bool) {
         if active {
@@ -877,16 +961,56 @@ impl Passthrough {
         Ok(())
     }
 
-    pub fn prepare(&mut self, cmd: vk::CommandBuffer) -> Result<()> {
-        if !self.visible.load(Ordering::Relaxed) && self.initialized {
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    pub fn view(&self) -> crate::Qsp1Frame {
+        use ash::vk::Handle;
+        crate::Qsp1Frame {
+            view: self.view.as_raw(),
+            sampler: self.sampler.as_raw(),
+            received_ns: self.received,
+            image_extent: [self.width as u32, self.height as u32],
+            intrinsics: self.intrinsics,
+            distortion: self.distortion,
+            camera_from_view: self.camera_from_view,
+            gains: self.gains,
+        }
+    }
+
+    /// The caller has retired this slot's submission fence before writing its staging buffer.
+    pub fn prepare(&mut self, cmd: vk::CommandBuffer, slot: usize) -> Result<()> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            let worker = self.worker.take().expect("finished QSP1 worker");
+            self.requested.store(false, Ordering::Release);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("QSP1 reader panicked"))??;
+            anyhow::bail!("QSP1 reader stopped before the display");
+        }
+        if !self.visible.load(Ordering::Acquire) {
             return Ok(());
         }
         let next = match self.latest.try_lock() {
             Ok(mut f) => f.take(),
-            Err(_) => None,
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                anyhow::bail!("QSP1 producer mailbox poisoned")
+            }
         };
-        let mut mask = if self.initialized { 0u32 } else { 3 };
-        if let Some(stereo) = next {
+        let mut mask = 0u32;
+        let timestamp = now_ns();
+        let start = self.visible_start.load(Ordering::Acquire);
+        if let Some(stereo) = next.filter(|pair| {
+            pair.frames
+                .iter()
+                .all(|f| fresh(f.received, start, timestamp))
+        }) {
             for (i, frame) in stereo.frames.iter().enumerate() {
                 let id = (frame.generation, frame.sequence);
                 if id != self.uploaded_ids[i] {
@@ -894,7 +1018,7 @@ impl Passthrough {
                         frame.raw.len() <= self.plane_bytes,
                         "RAW plane exceeds allocated capacity"
                     );
-                    self.staging.write_at(i * self.plane_bytes, &frame.raw)?;
+                    self.staging[slot].write_at(i * self.plane_bytes, &frame.raw)?;
                     self.strides[i] = frame.stride as u32;
                     self.received[i] = frame.received;
                     self.uploaded_ids[i] = id;
@@ -942,7 +1066,7 @@ impl Passthrough {
                     vk::PipelineBindPoint::COMPUTE,
                     self.compute_layout,
                     0,
-                    &[self.compute_set],
+                    &[self.compute_sets[slot]],
                     &[],
                 );
                 let params = [
@@ -997,7 +1121,11 @@ impl Drop for Passthrough {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            let _ = worker.join();
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("QSP1 reader stopped: {error:#}"),
+                Err(_) => eprintln!("QSP1 reader panicked"),
+            }
         }
         unsafe {
             let d = &self.gpu.device;
@@ -1016,6 +1144,17 @@ impl Drop for Passthrough {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_generation_and_future_camera_timestamps_are_excluded() {
+        let start = 1_000_000_000;
+        let now = start + MAX_AGE_NS;
+        assert!(!fresh(start, start, now));
+        assert!(fresh(start + 1, start, now));
+        assert!(!fresh(now + 1, start, now));
+        assert!(!fresh(now, now + 1, now));
+        assert!(!fresh(0, 0, 1));
+    }
 
     #[test]
     fn radial_lut_interpolation_preserves_the_analytic_fisheye_projection() {

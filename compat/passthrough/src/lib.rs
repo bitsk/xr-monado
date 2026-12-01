@@ -220,3 +220,98 @@ pub unsafe extern "C" fn xros_camera_destroy(ctx: *mut c_void) {
         c.status(false, false, true);
     }
 }
+
+/// Calibrated, side-by-side linear camera source. The display backend owns the
+/// command buffer and must retire GPU work before destroying this source.
+#[repr(C)]
+pub struct Qsp1Frame {
+    pub view: u64,
+    pub sampler: u64,
+    pub received_ns: [u64; 2],
+    pub image_extent: [u32; 2],
+    pub intrinsics: [[f32; 4]; 2],
+    pub distortion: [[f32; 4]; 2],
+    pub camera_from_view: [[[f32; 3]; 3]; 2],
+    pub gains: [f32; 3],
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xros_direct_camera_create(
+    gpa: vk::PFN_vkGetInstanceProcAddr,
+    instance: u64,
+    physical: u64,
+    device: u64,
+    family: u32,
+    config: *const std::ffi::c_char,
+) -> *mut c_void {
+    use std::os::unix::ffi::OsStrExt;
+    let create = || -> anyhow::Result<camera::Passthrough> {
+        let loader = ash::StaticFn {
+            get_instance_proc_addr: gpa,
+        };
+        let instance = ash::Instance::load(&loader, vk::Instance::from_raw(instance));
+        let physical = vk::PhysicalDevice::from_raw(physical);
+        let properties = instance.get_physical_device_queue_family_properties(physical);
+        anyhow::ensure!(
+            properties.get(family as usize).is_some_and(|family| family
+                .queue_flags
+                .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)),
+            "QSP1 playback needs a graphics and compute queue"
+        );
+        let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(device));
+        let gpu = Rc::new(gpu::Gpu {
+            queue: device.get_device_queue(family, 0),
+            device,
+            memory: instance.get_physical_device_memory_properties(physical),
+            family,
+        });
+        let path = std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(config).to_bytes());
+        camera::Passthrough::from_system_file(gpu, std::path::Path::new(path))
+    };
+    match create() {
+        Ok(camera) => Box::into_raw(Box::new(camera)).cast(),
+        Err(error) => {
+            eprintln!("QSP1_PROVIDER_OPEN_ERROR {error:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xros_direct_camera_visible(camera: *mut c_void, visible: bool) {
+    (&*camera.cast::<camera::Passthrough>()).set_visible(visible);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xros_direct_camera_requested(camera: *mut c_void) -> bool {
+    (&*camera.cast::<camera::Passthrough>()).requested()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xros_direct_camera_prepare(
+    camera: *mut c_void,
+    command: u64,
+    slot: u32,
+    frame: *mut Qsp1Frame,
+) -> i32 {
+    let camera = &mut *camera.cast::<camera::Passthrough>();
+    if slot >= 2 {
+        eprintln!("QSP1_PROVIDER_SLOT_ERROR {slot}");
+        return -1;
+    }
+    if let Err(error) = camera.prepare(vk::CommandBuffer::from_raw(command), slot as usize) {
+        eprintln!("QSP1_PROVIDER_DECODE_ERROR {error:#}");
+        return -1;
+    }
+    let active = camera.active();
+    if active {
+        frame.write(camera.view());
+    }
+    camera.submitted(active);
+    i32::from(active)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xros_direct_camera_destroy(camera: *mut c_void) {
+    drop(Box::from_raw(camera.cast::<camera::Passthrough>()));
+}

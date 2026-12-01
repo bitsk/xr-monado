@@ -19,7 +19,7 @@ add_custom_command(OUTPUT "${XROS_LIBRARY}"
     shaders/passthrough.comp shaders/background.vert shaders/background.frag
   VERBATIM)
 add_custom_target(xros_camera DEPENDS "${XROS_LIBRARY}")
-add_library(xros_passthrough SHARED layer.cpp)
+add_library(xros_passthrough SHARED layer.cpp qsp1.cpp)
 add_dependencies(xros_passthrough xros_camera)
 target_compile_features(xros_passthrough PRIVATE cxx_std_17)
 target_include_directories(xros_passthrough PRIVATE "${PROJECT_SOURCE_DIR}/src/external/openxr_includes")
