@@ -146,6 +146,12 @@ comp_window_xcb_create(struct comp_compositor *c)
 	return &w->base.base;
 }
 
+uint32_t
+comp_window_xcb_id(struct comp_target *ct)
+{
+	return ((struct comp_window_xcb *)ct)->window;
+}
+
 static void
 comp_window_xcb_destroy(struct comp_target *ct)
 {

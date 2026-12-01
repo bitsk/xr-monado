@@ -90,6 +90,10 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 int32_t
 vultra_direct_overwrite_target(struct vultra_direct *d, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb);
 
+// The host-owned X11 window ID remains valid until close. Only available on XCB.
+int32_t
+vultra_direct_xcb_window(struct vultra_direct *d, uint32_t *out_window);
+
 // The previous submission using frame.slot has completed when this returns.
 int32_t
 vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame);

@@ -9,6 +9,8 @@
 #include "util/comp_render_helpers.h"
 #include <math.h>
 #include "main/comp_compositor.h"
+#include "main/comp_window.h"
+#include "xrt/xrt_config_have.h"
 #include "math/m_api.h"
 
 #include <stdlib.h>
@@ -71,6 +73,21 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 fail:
 	vultra_direct_close(d);
 	return ret;
+}
+
+int32_t
+vultra_direct_xcb_window(struct vultra_direct *d, uint32_t *out)
+{
+#ifdef VK_USE_PLATFORM_XCB_KHR
+	if (d->c->target_factory == &comp_target_factory_xcb) {
+		*out = comp_window_xcb_id(d->c->target);
+		return VK_SUCCESS;
+	}
+#else
+	(void)d;
+	(void)out;
+#endif
+	return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
 int32_t
