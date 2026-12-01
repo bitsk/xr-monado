@@ -54,6 +54,7 @@
 #include <assert.h>
 #include <math.h>
 #include <inttypes.h>
+#include <errno.h>
 
 DEBUG_GET_ONCE_BOOL_OPTION(a081_frame_timing, "XRT_A081_COMPOSITOR_TIMING", false)
 
@@ -128,6 +129,7 @@ struct render_slot
 	VkResult result;
 	int64_t frame_id, submit_ns, complete_ns;
 	int64_t direct_wait_entry_ns, direct_wake_target_ns, direct_present_target_ns;
+	int64_t direct_timer_target_ns, direct_timer_return_ns;
 	uint64_t start_ns, acquired_ns, dispatched_ns, presented_ns, end_ns, reuse_wait_ns, wsi_wait_ns;
 	uint32_t depth;
 };
@@ -139,6 +141,11 @@ struct render_slot
  */
 struct comp_renderer
 {
+#ifdef XRT_OS_LINUX
+	//! Timer delivery error measured on this renderer thread.
+	int64_t direct_timer_late_ns[64];
+	unsigned next_direct_timer_sample;
+#endif
 	//! @name Durable members
 	//! @brief These don't require the images to be created and don't depend on it.
 	//! @{
@@ -490,9 +497,11 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 			        slot->frame_id, index, r->slot_count, slot->depth, slot->submit_ns, slot->complete_ns, slot->reuse_wait_ns, slot->wsi_wait_ns);
 			if (c->direct_scene) {
 				fprintf(stderr, "DIRECT_WAIT frame=%" PRIi64 " before_ns=%" PRIi64 " requested_ns=%" PRIi64
-				                " actual_ns=%" PRIu64 " desired_ns=%" PRIi64 "\n",
+				                " actual_ns=%" PRIu64 " desired_ns=%" PRIi64
+				                " timer_target_ns=%" PRIi64 " timer_return_ns=%" PRIi64 "\n",
 				        slot->frame_id, slot->direct_wait_entry_ns, slot->direct_wake_target_ns,
-				        slot->start_ns, slot->direct_present_target_ns);
+				        slot->start_ns, slot->direct_present_target_ns,
+				        slot->direct_timer_target_ns, slot->direct_timer_return_ns);
 			}
 			fprintf(stderr, "A081_COMP_TIMING frame=%" PRIi64 " mono_start_ns=%" PRIu64
 			        " acquire_update_ns=%" PRIu64 " dispatch_ns=%" PRIu64 " present_call_ns=%" PRIu64
@@ -1371,6 +1380,43 @@ comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu)
 	}
 }
 
+#ifdef XRT_OS_LINUX
+static VkResult
+wait_direct_deadline(struct comp_renderer *r, int64_t wake_ns, int64_t entered_ns, int64_t *timer_target, int64_t *timer_return)
+{
+	// Allow at most one fifth of one physical scan for the thread's measured
+	// timer delivery tail. Missed GPU periods do not enlarge that CPU budget.
+	int64_t guard = 0;
+	for (unsigned i = 0; i < ARRAY_SIZE(r->direct_timer_late_ns); ++i) {
+		guard = MAX(guard, r->direct_timer_late_ns[i]);
+	}
+	*timer_target = wake_ns - guard;
+	*timer_return = entered_ns;
+	if (*timer_target > entered_ns) {
+		struct timespec deadline;
+		os_ns_to_timespec(*timer_target, &deadline);
+		int error;
+		do {
+			error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
+		} while (error == EINTR);
+		if (error != 0) {
+			COMP_ERROR(r->c, "Direct frame timer: %s", strerror(error));
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
+		*timer_return = os_monotonic_get_ns();
+		r->direct_timer_late_ns[r->next_direct_timer_sample++ % ARRAY_SIZE(r->direct_timer_late_ns)] =
+		    MIN(*timer_return - *timer_target, r->c->frame_interval_ns / 5);
+	}
+
+	// A timer may return after the actual target. There is then no final wait.
+	int64_t current = *timer_return;
+	while (current < wake_ns) {
+		current = os_monotonic_get_ns();
+	}
+	return VK_SUCCESS;
+}
+#endif
+
 VkResult
 comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out)
 {
@@ -1387,8 +1433,15 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	c->frame.rendering.predicted_display_time_ns = predicted;
 	struct render_slot *slot = &r->slots[r->next_slot];
 	const bool trace_wait = debug_get_bool_option_a081_frame_timing();
-	const int64_t wait_entry = trace_wait ? os_monotonic_get_ns() : 0;
+	const int64_t wait_entry = os_monotonic_get_ns();
+	int64_t timer_target = wake, timer_return = wait_entry;
+#ifdef XRT_OS_LINUX
+	ret = wait_direct_deadline(r, wake, wait_entry, &timer_target, &timer_return);
+	if (ret != VK_SUCCESS) return ret;
+#else
 	u_wait_until(&c->base.sleeper, wake);
+	timer_return = os_monotonic_get_ns();
+#endif
 	int64_t now = os_monotonic_get_ns();
 	comp_target_mark_wake_up(ct, c->frame.rendering.id, now);
 	comp_target_mark_begin(ct, c->frame.rendering.id, now);
@@ -1405,6 +1458,8 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 		slot->direct_wait_entry_ns = wait_entry;
 		slot->direct_wake_target_ns = wake;
 		slot->direct_present_target_ns = desired;
+		slot->direct_timer_target_ns = timer_target;
+		slot->direct_timer_return_ns = timer_return;
 	}
 	slot->start_ns = now;
 	slot->reuse_wait_ns = reuse_wait;
