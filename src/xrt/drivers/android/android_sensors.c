@@ -292,7 +292,9 @@ android_device_destroy(struct xrt_device *xdev)
 	struct android_device *android = android_device(xdev);
 
 	// Destroy the thread object.
-	os_thread_helper_destroy(&android->oth);
+	if (android->oth.initialized) {
+		os_thread_helper_destroy(&android->oth);
+	}
 
 	// Now that the thread is not running we can destroy the lock.
 	os_mutex_destroy(&android->lock);
@@ -427,7 +429,10 @@ android_device_create(void)
 	u_distortion_cardboard_calculate(&args, d->base.hmd, &d->cardboard);
 
 	// Distortion information.
-	u_distortion_mesh_fill_in_compute(&d->base);
+	if (u_distortion_mesh_fill_in_compute(&d->base, NULL) != XRT_SUCCESS) {
+		android_device_destroy(&d->base);
+		return NULL;
+	}
 
 	// Everything done, finally start the thread.
 	os_thread_helper_init(&d->oth);

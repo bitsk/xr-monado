@@ -502,19 +502,13 @@ compositor_check_and_prepare_xdev(struct comp_compositor *c, struct xrt_device *
 	          "this should be done in the driver.",
 	          xdev->str);
 
-	u_distortion_mesh_fill_in_compute(xdev);
-
-	// clang-format off
-	has_meshuv = (xdev->hmd->distortion.models & XRT_DISTORTION_MODEL_MESHUV) != 0;
-	// clang-format on
-
-	if (has_meshuv) {
-		return true;
+	xrt_result_t result =
+	    has_compute ? u_distortion_mesh_fill_in_compute(xdev, NULL) : u_distortion_mesh_fill_in_none(xdev);
+	if (result != XRT_SUCCESS) {
+		COMP_ERROR(c, "Failed to fill in meshuv on xdev '%s': %d.", xdev->str, result);
+		return false;
 	}
-
-	COMP_ERROR(c, "Failed to fill in meshuv on the xdev '%s'.", xdev->str);
-
-	return false;
+	return true;
 }
 
 

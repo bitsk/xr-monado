@@ -4,7 +4,6 @@
 #include "math/m_api.h"
 #include "os/os_time.h"
 #include "util/u_device.h"
-#include "util/u_distortion_mesh.h"
 #include "a081_optics.h"
 #include "util/u_logging.h"
 #include <xr/head/production-v2/a081_tracking_client.h>
@@ -258,7 +257,12 @@ struct xrt_device *a081_create(void)
 		xdev->hmd->distortion.fov[i] = (struct xrt_fov){-atanf(profile->frustum_half_width_m/.0578449f), atanf(profile->frustum_half_width_m/.0578449f),
 		                                                        atanf(profile->frustum_half_height_m/.0578449f), -atanf(profile->frustum_half_height_m/.0578449f)};
 	}
-	a081_setup_optics(xdev);
+	xrt_result_t optics = a081_setup_optics(xdev);
+	if (optics != XRT_SUCCESS) {
+		U_LOG_E("%s RGB distortion mesh generation failed: %d", profile->model, optics);
+		destroy(xdev);
+		return NULL;
+	}
 	U_LOG_I("%s stock optical map: display FOV, RGB polynomial, panel overscan scale; physical acceptance pending", profile->model);
 	U_LOG_I("%s QVR pose: SDK android-portrait-v1, model factory body-to-eye in shared world; "
 	        "native XRT predicts body at query time; OpenVR submits the measured body", profile->model);

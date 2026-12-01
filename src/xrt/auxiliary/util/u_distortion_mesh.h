@@ -232,16 +232,23 @@ u_distortion_mesh_none(struct xrt_device *xdev, uint32_t view, float u, float v,
  *
  */
 
+//! Separable mesh knots in upright panel UV, shared by rows and columns, including 0 and 1.
+struct u_distortion_mesh_grid
+{
+	uint32_t cells;
+	const float *axis;
+};
+
 /*!
  * Given a @ref xrt_device generates meshes by calling
- * xdev->compute_distortion(), populates `xdev->hmd_parts.distortion.mesh` &
+ * xdev->compute_distortion() on the given grid (NULL uses the configured regular grid), populates `xdev->hmd_parts.distortion.mesh` &
  * `xdev->hmd_parts.distortion.models`.
  *
  * @relatesalso xrt_device
  * @ingroup aux_distortion
  */
-void
-u_distortion_mesh_fill_in_compute(struct xrt_device *xdev);
+xrt_result_t
+u_distortion_mesh_fill_in_compute(struct xrt_device *xdev, const struct u_distortion_mesh_grid *grid);
 
 /*!
  * Given a @ref xrt_device generates a no distortion mesh, populates
@@ -250,7 +257,7 @@ u_distortion_mesh_fill_in_compute(struct xrt_device *xdev);
  * @relatesalso xrt_device
  * @ingroup aux_distortion
  */
-void
+xrt_result_t
 u_distortion_mesh_fill_in_none(struct xrt_device *xdev);
 
 /*!

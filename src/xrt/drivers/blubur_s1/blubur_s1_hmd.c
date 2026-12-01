@@ -594,7 +594,10 @@ blubur_s1_hmd_create(struct os_hid_device *dev, const char *serial)
 	hmd->base.compute_distortion = debug_get_bool_option_blubur_s1_test_distortion()
 	                                   ? blubur_s1_hmd_compute_test_distortion
 	                                   : blubur_s1_hmd_compute_poly_3k_distortion;
-	u_distortion_mesh_fill_in_compute(&hmd->base);
+	if (u_distortion_mesh_fill_in_compute(&hmd->base, NULL) != XRT_SUCCESS) {
+		blubur_s1_hmd_destroy(&hmd->base);
+		return NULL;
+	}
 
 	snprintf(hmd->base.str, XRT_DEVICE_NAME_LEN, "Blubur S1");
 	snprintf(hmd->base.serial, XRT_DEVICE_NAME_LEN, "%s", serial);
