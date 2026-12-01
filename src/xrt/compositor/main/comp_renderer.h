@@ -68,6 +68,9 @@ comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu);
 VkResult
 comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out);
 
+void
+comp_direct_prepare_latch(struct comp_renderer *r);
+
 VkResult
 comp_direct_frame_present(struct comp_renderer *r, uint32_t acquire_count, const VkSemaphore *acquires,
                           uint32_t release_count, const VkSemaphore *releases);

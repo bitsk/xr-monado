@@ -70,6 +70,7 @@ vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], 
 	struct xrt_pose local[2];
 	struct xrt_fov fovs[2];
 	const struct xrt_vec3 default_eye_relation = {0.063f, 0, 0};
+	comp_direct_prepare_latch(c->r);
 	xrt_result_t ret = xrt_device_get_view_poses(c->xdev, &default_eye_relation,
 	                                            c->frame.rendering.predicted_display_time_ns, XRT_VIEW_TYPE_STEREO,
 	                                            2, &head, fovs, local);

@@ -130,6 +130,7 @@ struct render_slot
 	int64_t frame_id, submit_ns, complete_ns;
 	int64_t direct_wait_entry_ns, direct_wake_target_ns, direct_present_target_ns;
 	int64_t direct_timer_target_ns, direct_timer_return_ns;
+	int64_t direct_pose_ready_ns, direct_pose_target_ns, direct_pose_read_ns, direct_pose_wait_ns;
 	uint64_t start_ns, acquired_ns, dispatched_ns, presented_ns, end_ns, reuse_wait_ns, wsi_wait_ns;
 	uint32_t depth;
 };
@@ -146,6 +147,7 @@ struct comp_renderer
 	int64_t direct_timer_late_ns[64];
 	unsigned next_direct_timer_sample;
 #endif
+	int64_t direct_prepare_budget_ns;
 	//! @name Durable members
 	//! @brief These don't require the images to be created and don't depend on it.
 	//! @{
@@ -498,10 +500,12 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 			if (c->direct_scene) {
 				fprintf(stderr, "DIRECT_WAIT frame=%" PRIi64 " before_ns=%" PRIi64 " requested_ns=%" PRIi64
 				                " actual_ns=%" PRIu64 " desired_ns=%" PRIi64
-				                " timer_target_ns=%" PRIi64 " timer_return_ns=%" PRIi64 "\n",
+				                " timer_target_ns=%" PRIi64 " timer_return_ns=%" PRIi64
+				                " pose_ready_ns=%" PRIi64 " pose_target_ns=%" PRIi64 " pose_read_ns=%" PRIi64 "\n",
 				        slot->frame_id, slot->direct_wait_entry_ns, slot->direct_wake_target_ns,
 				        slot->start_ns, slot->direct_present_target_ns,
-				        slot->direct_timer_target_ns, slot->direct_timer_return_ns);
+				        slot->direct_timer_target_ns, slot->direct_timer_return_ns, slot->direct_pose_ready_ns,
+				        slot->direct_pose_target_ns, slot->direct_pose_read_ns);
 			}
 			fprintf(stderr, "A081_COMP_TIMING frame=%" PRIi64 " mono_start_ns=%" PRIu64
 			        " acquire_update_ns=%" PRIu64 " dispatch_ns=%" PRIu64 " present_call_ns=%" PRIu64
@@ -840,7 +844,10 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	slot->submit_ns = os_monotonic_get_ns();
 	ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &builder.submit_info, slot->fence);
 	vk_queue_unlock(vk->main_queue);
-	comp_target_mark_submit_begin(ct, frame_id, slot->submit_ns, slot->reuse_wait_ns + slot->wsi_wait_ns);
+	// Intentional waiting for a pose and waits on older images do not
+	// measure the CPU work needed to prepare and record the next frame.
+	comp_target_mark_submit_begin(ct, frame_id, slot->submit_ns,
+	                              slot->reuse_wait_ns + slot->wsi_wait_ns + slot->direct_pose_wait_ns);
 
 	// We have now completed the submit, even if we failed.
 	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
@@ -1382,7 +1389,7 @@ comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu)
 
 #ifdef XRT_OS_LINUX
 static VkResult
-wait_direct_deadline(struct comp_renderer *r, int64_t wake_ns, int64_t entered_ns, int64_t *timer_target, int64_t *timer_return)
+sleep_before_direct_prepare(struct comp_renderer *r, int64_t wake_ns, int64_t entered_ns, int64_t *timer_target, int64_t *timer_return)
 {
 	// Allow at most one fifth of one physical scan for the thread's measured
 	// timer delivery tail. Missed GPU periods do not enlarge that CPU budget.
@@ -1408,11 +1415,6 @@ wait_direct_deadline(struct comp_renderer *r, int64_t wake_ns, int64_t entered_n
 		    MIN(*timer_return - *timer_target, r->c->frame_interval_ns / 5);
 	}
 
-	// A timer may return after the actual target. There is then no final wait.
-	int64_t current = *timer_return;
-	while (current < wake_ns) {
-		current = os_monotonic_get_ns();
-	}
 	return VK_SUCCESS;
 }
 #endif
@@ -1436,7 +1438,7 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	const int64_t wait_entry = os_monotonic_get_ns();
 	int64_t timer_target = wake, timer_return = wait_entry;
 #ifdef XRT_OS_LINUX
-	ret = wait_direct_deadline(r, wake, wait_entry, &timer_target, &timer_return);
+	ret = sleep_before_direct_prepare(r, wake, wait_entry, &timer_target, &timer_return);
 	if (ret != VK_SUCCESS) return ret;
 #else
 	u_wait_until(&c->base.sleeper, wake);
@@ -1454,10 +1456,12 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) return ret;
 	r->acquired_buffer = (int32_t)image;
 	if (ret != VK_SUCCESS) return ret; // The caller must reopen and rebind its render pass.
+	slot->direct_wake_target_ns = wake;
+	slot->direct_present_target_ns = desired;
+	slot->direct_pose_ready_ns = slot->direct_pose_target_ns = slot->direct_pose_read_ns = 0;
+	slot->direct_pose_wait_ns = 0;
 	if (trace_wait) {
 		slot->direct_wait_entry_ns = wait_entry;
-		slot->direct_wake_target_ns = wake;
-		slot->direct_present_target_ns = desired;
 		slot->direct_timer_target_ns = timer_target;
 		slot->direct_timer_return_ns = timer_return;
 	}
@@ -1478,6 +1482,32 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	    .display_period_ns = period,
 	};
 	return VK_SUCCESS;
+}
+
+void
+comp_direct_prepare_latch(struct comp_renderer *r)
+{
+	struct render_slot *slot = &r->slots[r->next_slot];
+	const int64_t ready = os_monotonic_get_ns();
+	const int64_t scan = r->c->frame_interval_ns;
+	const int64_t wake = slot->direct_wake_target_ns;
+	const int64_t lead = slot->direct_present_target_ns - wake;
+	// The planned wake covers an entire frame. The preparation CPU budget
+	// has already been spent here. The rest still belongs to GPU and recording.
+	int64_t target = lead < scan ? MIN(wake + r->direct_prepare_budget_ns, ready + scan / 5) : ready;
+	int64_t prepare = ready - slot->start_ns - (int64_t)(slot->wsi_wait_ns + slot->reuse_wait_ns);
+	prepare = MIN(prepare, 2 * scan);
+	int64_t previous = r->direct_prepare_budget_ns;
+	r->direct_prepare_budget_ns += (prepare - previous) / (prepare > previous ? 2 : 8);
+
+	int64_t read_ns = ready;
+	while (read_ns < target) {
+		read_ns = os_monotonic_get_ns();
+	}
+	slot->direct_pose_ready_ns = ready;
+	slot->direct_pose_target_ns = target;
+	slot->direct_pose_read_ns = read_ns;
+	slot->direct_pose_wait_ns = read_ns - ready;
 }
 
 VkResult
