@@ -1180,10 +1180,6 @@ submit_slot_layers(volatile struct ipc_client_state *ics, struct ipc_layer_slot 
 	if (slot->layer_count > ARRAY_SIZE(slot->layers)) {
 		return XRT_ERROR_INVALID_ARGUMENT;
 	}
-	if (ics->server->reserve_projections) {
-		xrt_result_t reserve = ics->server->reserve_projections(ics->server->xsysc, xc, slot->layer_count);
-		if (reserve != XRT_SUCCESS) return reserve;
-	}
 	xrt_result_t ret = xrt_comp_layer_begin(xc, &slot->data);
 	if (ret != XRT_SUCCESS) {
 		return ret;
@@ -1192,6 +1188,17 @@ submit_slot_layers(volatile struct ipc_client_state *ics, struct ipc_layer_slot 
 	for (uint32_t i = 0; i < slot->layer_count; ++i) {
 		struct ipc_layer_entry *layer = &slot->layers[i];
 		struct xrt_layer_data *data = &layer->data;
+		if (ics->server->reserve_projections) {
+			const unsigned supported = XRT_LAYER_COMPOSITION_CORRECT_CHROMATIC_ABERRATION_BIT |
+			                           XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+			                           XRT_LAYER_COMPOSITION_UNPREMULTIPLIED_ALPHA_BIT |
+			                           XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT;
+			if ((data->type != XRT_LAYER_PROJECTION && data->type != XRT_LAYER_PROJECTION_DEPTH) ||
+			    data->view_count != 2 || (data->flags & ~supported)) {
+				ret = XRT_ERROR_FEATURE_NOT_SUPPORTED;
+				break;
+			}
+		}
 		struct xrt_device *dev = NULL;
 		ret = ipc_server_objects_get_xdev_and_validate(ics, layer->xdev_id, &dev);
 		if (ret != XRT_SUCCESS) {
@@ -1222,6 +1229,14 @@ submit_slot_layers(volatile struct ipc_client_state *ics, struct ipc_layer_slot 
 				ret = XRT_ERROR_INVALID_ARGUMENT;
 				break;
 			}
+			if (data->type == XRT_LAYER_PROJECTION || data->type == XRT_LAYER_PROJECTION_DEPTH) {
+				const struct xrt_sub_image *sub = data->type == XRT_LAYER_PROJECTION ? &data->proj.v[j].sub :
+				    j < data->view_count ? &data->depth.v[j].sub : &data->depth.d[j - data->view_count].sub;
+				if (sub->array_index >= ics->swapchain_data[id].array_size) {
+					ret = XRT_ERROR_INVALID_ARGUMENT;
+					break;
+				}
+			}
 			sc[j] = ics->xscs[id];
 		}
 		if (ret != XRT_SUCCESS) {
@@ -1245,6 +1260,8 @@ submit_slot_layers(volatile struct ipc_client_state *ics, struct ipc_layer_slot 
 			break;
 		}
 	}
+	if (ret == XRT_SUCCESS && ics->server->reserve_projections)
+		ret = ics->server->reserve_projections(ics->server->xsysc, xc, slot->layer_count);
 	if (ret != XRT_SUCCESS) {
 		xrt_result_t discard = xrt_comp_discard_frame(xc, slot->data.frame_id);
 		return discard == XRT_SUCCESS ? ret : discard;

@@ -80,6 +80,7 @@ struct ipc_swapchain_data
 	uint32_t height;
 	uint64_t format;
 	uint32_t image_count;
+	uint32_t array_size;
 
 	bool active;
 };

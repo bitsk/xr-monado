@@ -83,15 +83,16 @@ m_relation_history_push(struct m_relation_history *rh, struct xrt_space_relation
 	return ret;
 }
 
-enum m_relation_history_result
-m_relation_history_get(const struct m_relation_history *rh,
-                       int64_t at_timestamp_ns,
-                       struct xrt_space_relation *out_relation)
+static enum m_relation_history_result
+get_relation(const struct m_relation_history *rh, int64_t at_timestamp_ns,
+             bool allow_prediction, struct xrt_space_relation *out_relation)
 {
 	XRT_TRACE_MARKER();
 	std::unique_lock<os::Mutex> lock(rh->mutex);
 	try {
-		if (rh->impl.empty() || at_timestamp_ns == 0) {
+		if (rh->impl.empty() || at_timestamp_ns == 0 ||
+		    (!allow_prediction &&
+		     (at_timestamp_ns < rh->impl.front().timestamp || at_timestamp_ns > rh->impl.back().timestamp))) {
 			// Do nothing. You push nothing to the buffer you get nothing from the buffer.
 			*out_relation = {};
 			return M_RELATION_HISTORY_RESULT_INVALID;
@@ -181,6 +182,21 @@ m_relation_history_get(const struct m_relation_history *rh,
 		U_LOG_E("Caught exception: %s", e.what());
 		return M_RELATION_HISTORY_RESULT_INVALID;
 	}
+}
+
+enum m_relation_history_result
+m_relation_history_get(const struct m_relation_history *rh,
+                       int64_t at_timestamp_ns,
+                       struct xrt_space_relation *out_relation)
+{
+	return get_relation(rh, at_timestamp_ns, true, out_relation);
+}
+
+enum m_relation_history_result
+m_relation_history_get_recorded(const struct m_relation_history *rh, int64_t at_timestamp_ns,
+                                struct xrt_space_relation *out_relation)
+{
+	return get_relation(rh, at_timestamp_ns, false, out_relation);
 }
 
 static void

@@ -842,19 +842,11 @@ ipc_server_handle_client_connected(struct ipc_server *vs, xrt_ipc_handle_t ipc_h
 
 	os_mutex_lock(&vs->global_state.lock);
 
-	// Increment the connected client counter
-	vs->global_state.connected_client_count++;
-
-	// A client connected, so we're no longer in a delayed exit state
-	// (The delay thread will still check the client count before exiting)
-	vs->last_client_disconnect_ns = 0;
-
-	// find the next free thread in our array (server_thread_index is -1)
-	// and have it handle this connection
+	// An exiting thread publishes STOPPING only after its last use of the lock.
 	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
-		volatile struct ipc_client_state *_cs = &vs->threads[i].ics;
-		if (_cs->server_thread_index < 0) {
-			ics = _cs;
+		struct ipc_thread *thread = &vs->threads[i];
+		if (thread->state == IPC_THREAD_READY || thread->state == IPC_THREAD_STOPPING) {
+			ics = &thread->ics;
 			cs_index = i;
 			break;
 		}
@@ -870,17 +862,6 @@ ipc_server_handle_client_connected(struct ipc_server *vs, xrt_ipc_handle_t ipc_h
 	}
 
 	struct ipc_thread *it = &vs->threads[cs_index];
-	if (it->state != IPC_THREAD_READY && it->state != IPC_THREAD_STOPPING) {
-		// we should not get here
-		xrt_ipc_handle_close(ipc_handle);
-
-		// Unlock when we are done.
-		os_mutex_unlock(&vs->global_state.lock);
-
-		U_LOG_E("Client state management error!");
-		return;
-	}
-
 	if (it->state != IPC_THREAD_READY) {
 		os_thread_join(&it->thread);
 		os_thread_destroy(&it->thread);
@@ -908,16 +889,20 @@ ipc_server_handle_client_connected(struct ipc_server *vs, xrt_ipc_handle_t ipc_h
 	ics->plane_detection_xdev = NULL;
 
 	xrt_result_t xret = init_shm_and_instance_state(vs, ics);
-	if (xret != XRT_SUCCESS) {
-
-		// Unlock when we are done.
+	if (xret != XRT_SUCCESS || os_thread_start(&it->thread, ipc_server_client_thread, (void *)ics) != 0) {
+		if (xret == XRT_SUCCESS) {
+			ipc_shmem_destroy((xrt_shmem_handle_t *)&ics->ism_handle, (void **)&vs->isms[cs_index],
+			                  sizeof(struct ipc_shared_memory));
+		}
+		ipc_message_channel_close((struct ipc_message_channel *)&ics->imc);
+		ics->server_thread_index = -1;
+		it->state = IPC_THREAD_READY;
 		os_mutex_unlock(&vs->global_state.lock);
-
-		U_LOG_E("Failed to allocate shared memory!");
+		U_LOG_E("Could not initialize IPC client shared memory or thread");
 		return;
 	}
-
-	os_thread_start(&it->thread, ipc_server_client_thread, (void *)ics);
+	vs->global_state.connected_client_count++;
+	vs->last_client_disconnect_ns = 0;
 
 	// Unlock when we are done.
 	os_mutex_unlock(&vs->global_state.lock);
@@ -1094,14 +1079,18 @@ ipc_server_poll_display_owner(struct ipc_server *s)
 void
 ipc_server_close_display_owner(struct ipc_server *s)
 {
+	bool started[IPC_MAX_CLIENTS];
 	os_mutex_lock(&s->global_state.lock);
 	s->running = false;
 	for (size_t i = 0; i < ARRAY_SIZE(s->threads); i++) {
-		if (s->threads[i].ics.server_thread_index >= 0) shutdown(s->threads[i].ics.imc.ipc_handle, SHUT_RDWR);
+		const struct ipc_thread *t = &s->threads[i];
+		started[i] = t->state != IPC_THREAD_READY;
+		if (t->ics.server_thread_index >= 0 && t->ics.imc.ipc_handle >= 0)
+			shutdown(t->ics.imc.ipc_handle, SHUT_RDWR);
 	}
 	os_mutex_unlock(&s->global_state.lock);
 	for (size_t i = 0; i < ARRAY_SIZE(s->threads); i++) {
-		if (s->threads[i].state == IPC_THREAD_READY) continue;
+		if (!started[i]) continue;
 		os_thread_join(&s->threads[i].thread);
 		os_thread_destroy(&s->threads[i].thread);
 	}

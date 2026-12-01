@@ -26,6 +26,7 @@
 #include "util/u_distortion_mesh.h"
 #include "util/u_thread_priority.h"
 
+#include "math/m_api.h"
 #include "multi/comp_multi_private.h"
 #include "multi/comp_multi_interface.h"
 
@@ -674,11 +675,16 @@ comp_multi_reserve_direct_projections(struct xrt_system_compositor *sys, struct 
 	os_mutex_lock(&msc->list_and_timing_lock);
 	uint32_t reserved = count;
 	for (unsigned i = 0; i < ARRAY_SIZE(msc->clients); i++) {
-		if (msc->clients[i] && msc->clients[i] != mc) reserved += msc->clients[i]->reserved_projections;
+		const struct multi_compositor *other = msc->clients[i];
+		if (other && other != mc) {
+			// The older submitted frame can still be selected until its replacement is delivered.
+			uint32_t pending = MAX(other->scheduled.layer_count, other->delivered.layer_count);
+			reserved += MAX(pending, other->reserved_projections);
+		}
 	}
 	xrt_result_t ret = XRT_SUCCESS;
 	if (reserved > COMP_MULTI_DIRECT_PROJECTIONS) ret = XRT_ERROR_LAYER_LIMIT_EXCEEDED;
-	else if (count > mc->reserved_projections) mc->reserved_projections = count;
+	else mc->reserved_projections = count;
 	os_mutex_unlock(&msc->list_and_timing_lock);
 	return ret;
 }
@@ -760,7 +766,6 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 	msc->xmcc.notify_display_refresh_changed = system_compositor_notify_display_refresh_changed;
 	msc->base.xmcc = &msc->xmcc;
 	msc->base.info = *xsci;
-	msc->clock = clock;
 	msc->upaf = upaf;
 	msc->xcn = xcn;
 	msc->sessions.active_count = 0;

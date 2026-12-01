@@ -88,6 +88,15 @@ TEST_CASE("m_relation_history")
 
 		CHECK(m_relation_history_get(rh, 0, &out_relation) == M_RELATION_HISTORY_RESULT_INVALID);
 
+		CHECK(m_relation_history_get_recorded(rh, T0 - 1, &out_relation) == M_RELATION_HISTORY_RESULT_INVALID);
+		CHECK(out_relation.relation_flags == 0);
+		CHECK(m_relation_history_get_recorded(rh, T0, &out_relation) == M_RELATION_HISTORY_RESULT_EXACT);
+		CHECK(m_relation_history_get_recorded(rh, (T0 + T1) / 2, &out_relation) ==
+		      M_RELATION_HISTORY_RESULT_INTERPOLATED);
+		CHECK(out_relation.pose.position.x == 0.5f);
+		CHECK(m_relation_history_get_recorded(rh, T2 + 1, &out_relation) == M_RELATION_HISTORY_RESULT_INVALID);
+		CHECK(out_relation.relation_flags == 0);
+
 		CHECK(m_relation_history_get(rh, T0, &out_relation) == M_RELATION_HISTORY_RESULT_EXACT);
 		CHECK(out_relation.pose.position.x == 0.f);
 

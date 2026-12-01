@@ -10,6 +10,9 @@
  * @ingroup ipc_server
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_compositor.h"
@@ -82,7 +85,7 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 	int fd;
 	int ret;
 
-	fd = socket(PF_UNIX, SOCK_STREAM, 0);
+	fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) {
 		U_LOG_E("Message Socket Create Error!");
 		return fd;
@@ -94,6 +97,7 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 	int size = u_file_get_path_in_runtime_dir(XRT_IPC_MSG_SOCK_FILENAME, sock_file, PATH_MAX);
 	if (size == -1) {
 		U_LOG_E("Could not get socket file name");
+		close(fd);
 		return -1;
 	}
 
@@ -101,6 +105,7 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 	const int dst_size = (int)ARRAY_SIZE(addr.sun_path);
 	if (size >= dst_size) {
 		U_LOG_E("Total IPC path too long (%i > %i)", size, dst_size);
+		close(fd);
 		return -1;
 	}
 
@@ -119,6 +124,7 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 		ret = unlink(sock_file);
 		if (ret < 0) {
 			U_LOG_E("Failed to remove stale socket file %s: %s", sock_file, strerror(errno));
+			close(fd);
 			return ret;
 		}
 		ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
@@ -138,13 +144,17 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 		close(fd);
 		return ret;
 	}
-	// Save for later
-	ml->socket_filename = strdup(sock_file);
-
 	ret = listen(fd, IPC_MAX_CLIENTS);
 	if (ret < 0) {
+		unlink(sock_file);
 		close(fd);
 		return ret;
+	}
+	ml->socket_filename = strdup(sock_file);
+	if (!ml->socket_filename) {
+		unlink(sock_file);
+		close(fd);
+		return -1;
 	}
 	U_LOG_D("Created listening socket %s.", sock_file);
 	*out_fd = fd;
@@ -236,7 +246,7 @@ init_epoll(struct ipc_server_mainloop *ml, bool no_stdin)
 static void
 handle_listen(struct ipc_server *vs, struct ipc_server_mainloop *ml)
 {
-	int ret = accept(ml->listen_socket, NULL, NULL);
+	int ret = accept4(ml->listen_socket, NULL, NULL, SOCK_CLOEXEC);
 	if (ret < 0) {
 		U_LOG_E("accept '%i'", ret);
 		ipc_server_handle_failure(vs);

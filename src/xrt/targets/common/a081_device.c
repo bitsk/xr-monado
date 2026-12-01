@@ -210,11 +210,8 @@ static xrt_result_t
 get_recorded_stereo_views(struct xrt_device *xdev, int64_t at, struct xrt_space_relation *head, struct xrt_pose eyes[2])
 {
 	struct a081 *d = (struct a081 *)xdev;
-	enum m_relation_history_result result = m_relation_history_get(d->history, at, head);
-	if (result != M_RELATION_HISTORY_RESULT_EXACT && result != M_RELATION_HISTORY_RESULT_INTERPOLATED) {
-		*head = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
+	if (m_relation_history_get_recorded(d->history, at, head) == M_RELATION_HISTORY_RESULT_INVALID)
 		return XRT_SUCCESS;
-	}
 	a081_eye_center_relation(d->profile, head);
 	for (uint32_t i = 0; i < 2; i++) u_device_get_view_pose(&calibrated_ipd, i, &eyes[i]);
 	return XRT_SUCCESS;

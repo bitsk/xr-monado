@@ -214,16 +214,7 @@ image_view_array_cleanup(struct vk_bundle *vk, size_t array_size, VkImageView **
 static void
 image_cleanup(struct vk_bundle *vk, struct comp_swapchain_image *image)
 {
-	/*
-	 * This makes sure that any pending command buffer has completed and all
-	 * resources referred by it can now be manipulated. This make sure that
-	 * validation doesn't complain. This is done during image destruction so
-	 * isn't time critical.
-	 */
-	vk_queue_lock(vk->main_queue);
-	vk->vkDeviceWaitIdle(vk->device);
-	vk_queue_unlock(vk->main_queue);
-
+	// Frame slots hold these views until the GPU submission fence retires.
 	// The field array_size is shared, only reset once both are freed.
 	image_view_array_cleanup(vk, image->array_size, &image->views.alpha);
 	image_view_array_cleanup(vk, image->array_size, &image->views.no_alpha);

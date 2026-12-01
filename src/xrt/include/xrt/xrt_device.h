@@ -613,10 +613,6 @@ struct xrt_device
 	 *                         (Caution: Even if you have eye tracking, you
 	 *                         won't use eye orientation here!)
 	 */
-	/** Optional calibrated stereo views bracketed by real samples. Never extrapolates. */
-	xrt_result_t (*get_recorded_stereo_views)(struct xrt_device *xdev, int64_t at_timestamp_ns,
-	                                           struct xrt_space_relation *head, struct xrt_pose eyes[2]);
-
 	xrt_result_t (*get_view_poses)(struct xrt_device *xdev,
 	                               const struct xrt_vec3 *default_eye_relation,
 	                               int64_t at_timestamp_ns,
@@ -625,6 +621,10 @@ struct xrt_device
 	                               struct xrt_space_relation *out_head_relation,
 	                               struct xrt_fov *out_fovs,
 	                               struct xrt_pose *out_poses);
+
+	/** Optional calibrated stereo views bracketed by real samples. Never extrapolates. */
+	xrt_result_t (*get_recorded_stereo_views)(struct xrt_device *xdev, int64_t at_timestamp_ns,
+	                                           struct xrt_space_relation *head, struct xrt_pose eyes[2]);
 
 	/**
 	 * Compute the distortion at a single point.
