@@ -338,7 +338,8 @@ fn snapshot(
                 && (width * 2 * 5 / 4..=max_stride).contains(&stride)
                 && bytes == stride * height * 2
                 && meta.len() == 64 + bytes as u64,
-            "malformed QSP1 slot {slot} index {index}"
+            "malformed QSP1 slot {slot} index {index}: magic={:#x} v={} dimensions={}x{} expected={}x{} stride={stride} fourcc={:#x} camera={} payload={bytes} file_bytes={}",
+            word(0), word(4), word(8), word(12), width * 2, height * 2, word(20), word(24), meta.len()
         );
         if !fresh(received, 0, now_ns())
             || previous.is_some_and(|previous| {
@@ -468,9 +469,11 @@ impl Passthrough {
         let config = parse_config(file)?;
         let dir = std::fs::symlink_metadata(&config.directory)
             .context("stat direct QSP1 snapshot directory")?;
+        let gid = unsafe { libc::getegid() };
         ensure!(
-            dir.is_dir() && dir.uid() == 0 && dir.mode() & 0o022 == 0,
-            "direct QSP1 snapshots require a root-owned directory"
+            dir.is_dir() && dir.uid() == 0 && dir.gid() == gid && gid != 0
+                && dir.mode() & 0o027 == 0,
+            "direct QSP1 directory must be root-owned and accessible only to the renderer group"
         );
         Self::new(gpu, config, None, 2)
     }
