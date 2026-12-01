@@ -29,6 +29,8 @@ struct vultra_direct_gpu
 	uint32_t queue_family, image_count, slot_count;
 	VkFormat format;
 	VkExtent2D extent;
+	// One graphics subpass: sRGB scanout colour at attachment 0 and transient
+	// D16 at attachment 1. Start with colour and depth clear values (depth 1).
 	VkRenderPass render_pass;
 	const float *vertices; // borrowed until close, position.xy + R/G/B UV
 	const uint32_t *indices;

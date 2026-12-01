@@ -580,8 +580,9 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 
 		if (r->c->direct_scene) {
 			r->target_render_pass.r = &r->c->nr;
+			r->target_render_pass.direct_depth = true;
 			VkResult ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_CLEAR,
-			                                             r->c->target->final_layout, &r->target_render_pass.render_pass);
+			                                             r->c->target->final_layout, true, &r->target_render_pass.render_pass);
 			VK_CHK_AND_RET(ret, "direct panel render pass");
 		} else if (!render_gfx_render_pass_init(&r->target_render_pass, &r->c->nr, r->c->target->format,
 		                                        VK_ATTACHMENT_LOAD_OP_CLEAR, r->c->target->final_layout)) {

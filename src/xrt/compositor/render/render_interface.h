@@ -691,6 +691,7 @@ struct render_viewport_data
  */
 struct render_gfx_render_pass
 {
+	bool direct_depth;
 	struct render_resources *r;
 
 	//! The format of the image(s) we are rendering to.
@@ -740,7 +741,7 @@ struct render_gfx_render_pass
  */
 VkResult
 render_gfx_create_render_pass(struct vk_bundle *vk, VkFormat format, VkAttachmentLoadOp load_op,
-                              VkImageLayout final_layout, VkRenderPass *out);
+                              VkImageLayout final_layout, bool direct_depth, VkRenderPass *out);
 
 bool
 render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
@@ -785,6 +786,9 @@ struct render_gfx_target_resources
 
 	//! Framebuffer for this target, depends on given VkImageView.
 	VkFramebuffer framebuffer;
+	VkImage depth_image;
+	VkDeviceMemory depth_memory;
+	VkImageView depth_view;
 };
 
 /*!

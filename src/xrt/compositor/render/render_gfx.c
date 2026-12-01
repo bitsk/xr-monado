@@ -44,11 +44,12 @@ render_gfx_create_render_pass(struct vk_bundle *vk,
                             VkFormat format,
                             VkAttachmentLoadOp load_op,
                             VkImageLayout final_layout,
+                            bool direct_depth,
                             VkRenderPass *out_render_pass)
 {
 	VkResult ret;
 
-	VkAttachmentDescription attachments[1] = {
+	VkAttachmentDescription attachments[2] = {
 	    {
 	        .format = format,
 	        .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -61,6 +62,18 @@ render_gfx_create_render_pass(struct vk_bundle *vk,
 	        .flags = 0,
 	    },
 	};
+
+	attachments[1] = (VkAttachmentDescription){
+		.format = VK_FORMAT_D16_UNORM,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+		.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	};
+	VkAttachmentReference depth_reference = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
 
 	VkAttachmentReference color_reference = {
 	    .attachment = 0,
@@ -75,7 +88,7 @@ render_gfx_create_render_pass(struct vk_bundle *vk,
 	        .colorAttachmentCount = 1,
 	        .pColorAttachments = &color_reference,
 	        .pResolveAttachments = NULL,
-	        .pDepthStencilAttachment = NULL,
+	        .pDepthStencilAttachment = direct_depth ? &depth_reference : NULL,
 	        .preserveAttachmentCount = 0,
 	        .pPreserveAttachments = NULL,
 	    },
@@ -90,9 +103,15 @@ render_gfx_create_render_pass(struct vk_bundle *vk,
 	    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	};
 
+	if (direct_depth) {
+		acquire.srcStageMask |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+		acquire.dstStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		acquire.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		acquire.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	}
 	VkRenderPassCreateInfo render_pass_info = {
 	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-	    .attachmentCount = ARRAY_SIZE(attachments),
+	    .attachmentCount = direct_depth ? 2u : 1u,
 	    .pAttachments = attachments,
 	    .subpassCount = ARRAY_SIZE(subpasses),
 	    .pSubpasses = subpasses,
@@ -116,6 +135,7 @@ render_gfx_create_render_pass(struct vk_bundle *vk,
 XRT_CHECK_RESULT static VkResult
 create_framebuffer(struct vk_bundle *vk,
                    VkImageView image_view,
+                   VkImageView depth_view,
                    VkRenderPass render_pass,
                    uint32_t width,
                    uint32_t height,
@@ -123,12 +143,12 @@ create_framebuffer(struct vk_bundle *vk,
 {
 	VkResult ret;
 
-	VkImageView attachments[1] = {image_view};
+	VkImageView attachments[2] = {image_view, depth_view};
 
 	VkFramebufferCreateInfo frame_buffer_info = {
 	    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
 	    .renderPass = render_pass,
-	    .attachmentCount = ARRAY_SIZE(attachments),
+	    .attachmentCount = depth_view ? 2u : 1u,
 	    .pAttachments = attachments,
 	    .width = width,
 	    .height = height,
@@ -726,6 +746,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    format,                        // target_format
 	    load_op,                       //
 	    final_layout,                  //
+	    false,                         // direct_depth
 	    &rgrp->render_pass);           // out_render_pass
 	VK_CHK_WITH_GOTO(ret, "create_implicit_render_pass", fail);
 	VK_NAME_RENDER_PASS(vk, rgrp->render_pass, "render_gfx_render_pass render pass");
@@ -930,14 +951,25 @@ render_gfx_target_resources_init(struct render_gfx_target_resources *rtr,
 	VkResult ret;
 	rtr->r = r;
 
+	if (rgrp->direct_depth) {
+		ret = vk_create_image_simple(vk, extent, VK_FORMAT_D16_UNORM,
+		                             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+		                             &rtr->depth_memory, &rtr->depth_image);
+		VK_CHK_WITH_RET(ret, "create direct transient depth image", false);
+		VkImageSubresourceRange range = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+		ret = vk_create_view(vk, rtr->depth_image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D16_UNORM, range, &rtr->depth_view);
+		VK_CHK_WITH_GOTO(ret, "create direct depth view", fail);
+	}
+
 	ret = create_framebuffer( //
 	    vk,                   //
 	    target,               // image_view
+	    rtr->depth_view,      // optional direct depth
 	    rgrp->render_pass,    //
 	    extent.width,         //
 	    extent.height,        //
 	    &rtr->framebuffer);   // out_external_framebuffer
-	VK_CHK_WITH_RET(ret, "create_framebuffer", false);
+	VK_CHK_WITH_GOTO(ret, "create_framebuffer", fail);
 	VK_NAME_FRAMEBUFFER(vk, rtr->framebuffer, "render_gfx_target_resources framebuffer");
 
 	// Set fields.
@@ -945,6 +977,10 @@ render_gfx_target_resources_init(struct render_gfx_target_resources *rtr,
 	rtr->extent = extent;
 
 	return true;
+
+fail:
+	render_gfx_target_resources_fini(rtr);
+	return false;
 }
 
 void
@@ -953,6 +989,9 @@ render_gfx_target_resources_fini(struct render_gfx_target_resources *rtr)
 	struct vk_bundle *vk = vk_from_rtr(rtr);
 
 	D(Framebuffer, rtr->framebuffer);
+	D(ImageView, rtr->depth_view);
+	D(Image, rtr->depth_image);
+	DF(Memory, rtr->depth_memory);
 
 	U_ZERO(rtr);
 }
