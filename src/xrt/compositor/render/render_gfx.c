@@ -719,6 +719,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 {
 	struct vk_bundle *vk = r->vk;
 	VkResult ret;
+	rgrp->r = r;
 
 	ret = create_implicit_render_pass( //
 	    vk,                            //
@@ -726,7 +727,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    load_op,                       //
 	    final_layout,                  //
 	    &rgrp->render_pass);           // out_render_pass
-	VK_CHK_WITH_RET(ret, "create_implicit_render_pass", false);
+	VK_CHK_WITH_GOTO(ret, "create_implicit_render_pass", fail);
 	VK_NAME_RENDER_PASS(vk, rgrp->render_pass, "render_gfx_render_pass render pass");
 
 	struct mesh_params simple_params = {
@@ -745,7 +746,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->mesh_vert,     //
 	    r->shaders->mesh_frag,     //
 	    &rgrp->mesh.pipeline);     // out_mesh_pipeline
-	VK_CHK_WITH_RET(ret, "create_mesh_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_mesh_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->mesh.pipeline, "render_gfx_render_pass mesh pipeline");
 
 	struct mesh_params timewarp_params = {
@@ -764,7 +765,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->mesh_vert,          //
 	    r->shaders->mesh_frag,          //
 	    &rgrp->mesh.pipeline_timewarp); // out_mesh_pipeline
-	VK_CHK_WITH_RET(ret, "create_mesh_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_mesh_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->mesh.pipeline_timewarp, "render_gfx_render_pass mesh pipeline timewarp");
 
 	const VkBlendFactor blend_factor_premultiplied_alpha = VK_BLEND_FACTOR_ONE;
@@ -780,7 +781,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_cylinder_vert,            //
 	    r->shaders->layer_cylinder_frag,            //
 	    &rgrp->layer.cylinder_premultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.cylinder_premultiplied_alpha,
 	                 "render_gfx_render_pass cylinder premultiplied alpha");
 
@@ -793,7 +794,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_cylinder_vert,              // module_vert
 	    r->shaders->layer_cylinder_frag,              // module_frag
 	    &rgrp->layer.cylinder_unpremultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.cylinder_unpremultiplied_alpha,
 	                 "render_gfx_render_pass cylinder unpremultiplied alpha");
 
@@ -807,7 +808,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_equirect2_vert,            // module_vert
 	    r->shaders->layer_equirect2_frag,            // module_frag
 	    &rgrp->layer.equirect2_premultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.equirect2_premultiplied_alpha,
 	                 "render_gfx_render_pass equirect2 premultiplied alpha");
 
@@ -820,7 +821,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_equirect2_vert,              // module_vert
 	    r->shaders->layer_equirect2_frag,              // module_frag
 	    &rgrp->layer.equirect2_unpremultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.equirect2_unpremultiplied_alpha,
 	                 "render_gfx_render_pass equirect2 unpremultiplied alpha");
 
@@ -834,7 +835,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_projection_vert,      // module_vert
 	    r->shaders->layer_projection_frag,      // module_frag
 	    &rgrp->layer.proj_premultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.proj_premultiplied_alpha,
 	                 "render_gfx_render_pass projection premultiplied alpha");
 
@@ -847,7 +848,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_projection_vert,        // module_vert
 	    r->shaders->layer_projection_frag,        // module_frag
 	    &rgrp->layer.proj_unpremultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.proj_unpremultiplied_alpha,
 	                 "render_gfx_render_pass projection unpremultiplied alpha");
 
@@ -861,7 +862,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_quad_vert,            // module_vert
 	    r->shaders->layer_quad_frag,            // module_frag
 	    &rgrp->layer.quad_premultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.quad_premultiplied_alpha, "render_gfx_render_pass quad premultiplied alpha");
 
 	ret = create_layer_pipeline(                  //
@@ -873,18 +874,21 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->shaders->layer_quad_vert,              // module_vert
 	    r->shaders->layer_quad_frag,              // module_frag
 	    &rgrp->layer.quad_unpremultiplied_alpha); // out_pipeline
-	VK_CHK_WITH_RET(ret, "create_layer_pipeline", false);
+	VK_CHK_WITH_GOTO(ret, "create_layer_pipeline", fail);
 	VK_NAME_PIPELINE(vk, rgrp->layer.quad_unpremultiplied_alpha,
 	                 "render_gfx_render_pass quad unpremultiplied alpha");
 
 	// Set fields.
-	rgrp->r = r;
 	rgrp->format = format;
 	rgrp->sample_count = VK_SAMPLE_COUNT_1_BIT;
 	rgrp->load_op = load_op;
 	rgrp->final_layout = final_layout;
 
 	return true;
+
+fail:
+	render_gfx_render_pass_fini(rgrp);
+	return false;
 }
 
 void
@@ -990,13 +994,13 @@ render_gfx_begin(struct render_gfx *render)
 	ret = vk->vkBeginCommandBuffer( //
 	    render->r->frame->cmd,             //
 	    &begin_info);               //
-	VK_CHK_WITH_RET(ret, "vkResetCommandPool", false);
+	VK_CHK_WITH_RET(ret, "vkBeginCommandBuffer", false);
 
 	vk->vkCmdResetQueryPool(   //
 	    render->r->frame->cmd,        //
 	    render->r->frame->query_pool, //
 	    0,                     // firstQuery
-	    2);                    // queryCount
+	    render->r->frame->profile_passes ? RENDER_QUERY_COUNT : 2); // queryCount
 
 	vk->vkCmdWriteTimestamp(               //
 	    render->r->frame->cmd,                    //
@@ -1051,6 +1055,7 @@ render_gfx_fini(struct render_gfx *render)
 
 bool
 render_gfx_begin_target(struct render_gfx *render,
+                        const char *pass_name,
                         struct render_gfx_target_resources *rtr,
                         const VkClearColorValue *color)
 {
@@ -1062,6 +1067,15 @@ render_gfx_begin_target(struct render_gfx *render,
 	VkRenderPass render_pass = rtr->rgrp->render_pass;
 	VkFramebuffer framebuffer = rtr->framebuffer;
 	VkExtent2D extent = rtr->extent;
+	struct render_frame_resources *frame = render->r->frame;
+	if (frame->profile_passes) {
+		uint32_t index = frame->pass_count;
+		assert(index < RENDER_MAX_GPU_PASSES);
+		frame->passes[index].name = pass_name;
+		frame->passes[index].x = extent.width;
+		frame->passes[index].y = extent.height;
+		vk->vkCmdWriteTimestamp(frame->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, frame->query_pool, 2 + 2 * index);
+	}
 
 	begin_render_pass(  //
 	    vk,             //
@@ -1084,7 +1098,12 @@ render_gfx_end_target(struct render_gfx *render)
 	render->rtr = NULL;
 
 	// Stop the [shared] render pass.
-	vk->vkCmdEndRenderPass(render->r->frame->cmd);
+	struct render_frame_resources *frame = render->r->frame;
+	vk->vkCmdEndRenderPass(frame->cmd);
+	if (frame->profile_passes) {
+		vk->vkCmdWriteTimestamp(frame->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, frame->query_pool, 3 + 2 * frame->pass_count);
+		frame->pass_count++;
+	}
 }
 
 void

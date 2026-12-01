@@ -139,6 +139,7 @@ vktest_init_bundle(struct vk_bundle *vk)
 	                           optional_device_extension_list.get(),
 	                           U_LOGGING_TRACE,
 	                           false /* only_compute_queue */,
+	                           false /* direct_display */,
 	                           true /*timeline_semaphore*/,
 	                           -1,
 	                           -1};

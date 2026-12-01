@@ -368,7 +368,8 @@ comp_render_gfx_add_target(struct comp_render_dispatch_data *data, struct render
  */
 static inline void
 comp_render_gfx_add_squash_view(struct comp_render_dispatch_data *data,
-                                const struct xrt_pose *world_pose,
+                                const struct xrt_pose *world_pose_scanout_begin,
+                                const struct xrt_pose *world_pose_scanout_end,
                                 const struct xrt_pose *eye_pose,
                                 const struct xrt_fov *fov,
                                 VkImage squash_image,
@@ -377,8 +378,8 @@ comp_render_gfx_add_squash_view(struct comp_render_dispatch_data *data,
 {
 	struct comp_render_view_data *view = comp_render_dispatch_add_squash_view( //
 	    data,                                                                  //
-	    world_pose,                                                            //
-	    world_pose,                                                            //
+	    world_pose_scanout_begin,                                              //
+	    world_pose_scanout_end,                                                            //
 	    eye_pose,                                                              //
 	    fov,                                                                   //
 	    squash_image,                                                          //
@@ -431,7 +432,7 @@ comp_render_gfx_add_target_view(struct comp_render_dispatch_data *data,
  * @param[in] d Common render dispatch data
  * @param[in] transition_to Desired image layout for target images
  */
-void
+VkResult
 comp_render_gfx_layers(struct render_gfx *render,
                        const struct comp_layer *layers,
                        uint32_t layer_count,
@@ -472,7 +473,7 @@ comp_render_gfx_layers(struct render_gfx *render,
  * @param[in] layer_count Number of elements in @p layers array.
  * @param[in] d Common render dispatch data
  */
-void
+VkResult
 comp_render_gfx_dispatch(struct render_gfx *render,
                          const struct comp_layer *layers,
                          const uint32_t layer_count,

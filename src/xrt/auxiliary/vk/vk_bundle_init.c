@@ -850,7 +850,6 @@ vk_select_physical_device(struct vk_bundle *vk, int forced_index)
 
 XRT_CHECK_RESULT VkResult
 vk_create_device(struct vk_bundle *vk,
-                 int forced_index,
                  bool only_compute,
                  VkQueueGlobalPriorityEXT global_priority,
                  struct u_extension_list *required_device_ext_list,
@@ -859,9 +858,6 @@ vk_create_device(struct vk_bundle *vk,
 {
 	struct u_extension_list *device_ext_list = NULL;
 	VkResult ret;
-
-	ret = select_physical_device(vk, forced_index);
-	VK_CHK_WITH_GOTO(ret, "select_physical_device", err_destroy);
 
 	ret = vk_build_device_extensions_with_skip( //
 	    vk,                                     //

@@ -116,6 +116,9 @@ struct comp_settings
  * @ingroup comp_main
  */
 void
+comp_settings_set_formats(struct comp_settings *s);
+
+void
 comp_settings_init(struct comp_settings *s, struct xrt_device *xdev);
 
 

@@ -560,26 +560,20 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	 * Checking for support and selecting some properties.
 	 */
 
+	// Surface format/capability queries require this physical device to support the surface.
+	ret = comp_target_queue_supports_present(ct, present_queue, &supported);
+	VK_CHK_AND_RET(ret, "comp_target_queue_supports_present");
+	if (!supported) {
+		COMP_ERROR(ct->c, "Queue family %u does not support presentation to %s", present_queue->family_index, ct->name);
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
 	// Get information.
 	struct vk_surface_info info = {0};
 	ret = vk_surface_info_fill_in(vk, &info, cts->surface.handle);
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "vk_surface_info_fill_in: %s", vk_result_string(ret));
 		return ret;
-	}
-
-	// Can we create swapchains from the surface on this device and queue.
-	ret = comp_target_queue_supports_present(ct, present_queue, &supported);
-	VK_CHK_WITH_GOTO(ret, "comp_target_queue_supports_present", error_print_and_free);
-	if (!supported) {
-		/*
-		 * As the code is written now this won't actually fail in this
-		 * function, we can happily create the images. But when trying
-		 * to present the images it will fail.
-		 */
-		COMP_ERROR(ct->c, "Queue family (index: %u) does not support presentation ops for %s surfaces.",
-		           present_queue->family_index, ct->name);
-		goto error_print_and_free;
 	}
 
 	// Check that the present mode is supported.
@@ -601,6 +595,15 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 
 	// Print info about the surface.
 	vk_print_surface_info(vk, &info, print_log_level);
+
+	if ((info.caps.supportedUsageFlags & create_info->image_usage) != create_info->image_usage ||
+	    (cts->display != VK_NULL_HANDLE && !ct->c->settings.use_compute &&
+	     cts->surface.format.colorSpace != create_info->color_space)) {
+		COMP_ERROR(ct->c, "Unsupported display format/usage: format=%s color_space=%s requested_usage=%#x supported_usage=%#x",
+		           vk_format_string(cts->surface.format.format), vk_color_space_string(cts->surface.format.colorSpace),
+		           create_info->image_usage, info.caps.supportedUsageFlags);
+		goto error_print_and_free;
+	}
 
 	// Get the caps first.
 	VkSurfaceCapabilitiesKHR surface_caps = info.caps;
@@ -700,6 +703,10 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 		return ret;
 	}
 
+	COMP_INFO(ct->c, "Display target: renderer=%s format=%s color_space=%s image_usage=%#x supported_usage=%#x extent=%ux%u",
+	          ct->c->settings.use_compute ? "compute" : "graphics", vk_format_string(swapchain_info.imageFormat),
+	          vk_color_space_string(swapchain_info.imageColorSpace), swapchain_info.imageUsage,
+	          surface_caps.supportedUsageFlags, extent.width, extent.height);
 	VK_NAME_SWAPCHAIN(vk, cts->swapchain.handle, "comp_target_swapchain swapchain");
 
 

@@ -264,7 +264,7 @@ calc_vertex_rot_data(struct comp_renderer *r, struct xrt_matrix_2x2 out_vertex_r
 	}
 }
 
-static void
+static XRT_CHECK_RESULT bool
 calc_pose_data(struct comp_renderer *r,
                enum comp_target_fov_source fov_source,
                struct xrt_fov out_fovs[XRT_MAX_VIEWS],
@@ -300,7 +300,8 @@ calc_pose_data(struct comp_renderer *r,
 		    &device_compositor_info);                       //
 
 		if (xret != XRT_SUCCESS) {
-			COMP_WARN(r->c, "xrt_device_get_compositor_info failed, assuming 0 scanout time");
+			COMP_ERROR(r->c, "xrt_device_get_compositor_info failed: %d", xret);
+			return false;
 		} else if (device_compositor_info.scanout_direction == XRT_SCANOUT_DIRECTION_TOP_TO_BOTTOM) {
 			scanout_time_ns = device_compositor_info.scanout_time_ns;
 		} else {
@@ -327,7 +328,7 @@ calc_pose_data(struct comp_renderer *r,
 		u_pp_delegate_t dg = u_pp_sink_stack_only_init(&sink);
 		u_pp_xrt_result(dg, xret);
 		U_LOG_E("xrt_device_get_view_poses failed: %s", sink.buffer);
-		return;
+		return false;
 	}
 
 	// Pose at end of scanout
@@ -346,7 +347,7 @@ calc_pose_data(struct comp_renderer *r,
 			u_pp_delegate_t dg = u_pp_sink_stack_only_init(&sink);
 			u_pp_xrt_result(dg, xret);
 			U_LOG_E("xrt_device_get_view_poses failed: %s", sink.buffer);
-			return;
+			return false;
 		}
 	} else {
 		for (size_t i = 0; i < XRT_MAX_VIEWS; ++i) {
@@ -396,10 +397,11 @@ calc_pose_data(struct comp_renderer *r,
 		r->c->base.frame_params.fovs[i] = fov;
 		r->c->base.frame_params.poses[i] = result_scanout_start.pose;
 	}
+	return true;
 }
 
 //! @pre comp_target_has_images(r->c->target)
-static void
+static bool
 renderer_build_rendering_target_resources(struct comp_renderer *r,
                                           struct render_gfx_target_resources *rtr,
                                           uint32_t index)
@@ -411,7 +413,7 @@ renderer_build_rendering_target_resources(struct comp_renderer *r,
 	VkImageView image_view = r->c->target->images[index].view;
 	VkExtent2D extent = {r->c->target->width, r->c->target->height};
 
-	render_gfx_target_resources_init( //
+	return render_gfx_target_resources_init( //
 	    rtr,                          //
 	    &c->nr,                       //
 	    &r->target_render_pass,       //
@@ -476,8 +478,8 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 		} else if (timing && vk->features.timestamp_valid_bits) {
 			valid = render_resources_get_duration(&c->nr, &gpu_ns);
 		}
-		if (slot->compute.profile_passes) {
-			ret = render_compute_log_passes(&slot->compute, slot->frame_id);
+		if (slot->resources.profile_passes) {
+			ret = render_log_passes(&c->nr, slot->frame_id, r->settings->use_compute);
 		}
 		if (timing) {
 			fprintf(stderr, "A081_COMP_SLOT frame=%" PRIi64 " slot=%u slots=%u outstanding=%u submit_ns=%" PRIi64
@@ -552,15 +554,20 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		r->rtr_array = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
 		if (!r->rtr_array) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-		render_gfx_render_pass_init(     //
+		bool initialized = render_gfx_render_pass_init(     //
 		    &r->target_render_pass,      // rgrp
 		    &r->c->nr,                   // struct render_resources
 		    r->c->target->format,        //
 		    VK_ATTACHMENT_LOAD_OP_CLEAR, // load_op
 		    r->c->target->final_layout); // final_layout
+		if (!initialized) {
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
 
 		for (uint32_t i = 0; i < r->buffer_count; ++i) {
-			renderer_build_rendering_target_resources(r, &r->rtr_array[i], i);
+			if (!renderer_build_rendering_target_resources(r, &r->rtr_array[i], i)) {
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
 		}
 	}
 
@@ -592,11 +599,15 @@ renderer_close_renderings_and_fences(struct comp_renderer *r)
 	// Renderings
 	if (r->buffer_count > 0 && r->rtr_array != NULL) {
 		for (uint32_t i = 0; i < r->buffer_count; i++) {
-			render_gfx_target_resources_fini(&r->rtr_array[i]);
+			if (r->rtr_array[i].framebuffer) {
+				render_gfx_target_resources_fini(&r->rtr_array[i]);
+			}
 		}
 
 		// Close the render pass used for rendering to the target.
-		render_gfx_render_pass_fini(&r->target_render_pass);
+		if (r->target_render_pass.render_pass) {
+			render_gfx_render_pass_fini(&r->target_render_pass);
+		}
 
 		free(r->rtr_array);
 		r->rtr_array = NULL;
@@ -688,7 +699,8 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 		pre_rotate = true;
 	}
 
-	if (!render_distortion_images_ensure(&r->c->nr, &r->c->base.vk, r->c->xdev, pre_rotate))
+	if (r->settings->use_compute &&
+	    !render_distortion_images_ensure(&c->nr, &c->base.vk, c->xdev, pre_rotate))
 		return false;
 
 	r->buffer_count = r->c->target->image_count;
@@ -944,14 +956,16 @@ dispatch_graphics(struct comp_renderer *r,
 	struct xrt_pose world_poses_scanout_begin[XRT_MAX_VIEWS];
 	struct xrt_pose world_poses_scanout_end[XRT_MAX_VIEWS];
 	struct xrt_pose eye_poses[XRT_MAX_VIEWS];
-	calc_pose_data(                //
+	if (!calc_pose_data(           //
 	    r,                         //
 	    fov_source,                //
 	    fovs,                      //
 	    world_poses_scanout_begin, //
 	    world_poses_scanout_end,   //
 	    eye_poses,                 //
-	    render->r->view_count);    //
+	    render->r->view_count)) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
 
 	// Does everything.
 	bool recorded = chl_frame_state_gfx_default_pipeline( //
@@ -960,6 +974,7 @@ dispatch_graphics(struct comp_renderer *r,
 	    layers,                           //
 	    layer_count,                      //
 	    world_poses_scanout_begin,        //
+	    world_poses_scanout_end,          //
 	    eye_poses,                        //
 	    fovs,                             //
 	    rtr,                              //
@@ -1008,14 +1023,16 @@ dispatch_compute(struct comp_renderer *r,
 	struct xrt_pose world_poses_scanout_begin[XRT_MAX_VIEWS];
 	struct xrt_pose world_poses_scanout_end[XRT_MAX_VIEWS];
 	struct xrt_pose eye_poses[XRT_MAX_VIEWS];
-	calc_pose_data(                //
+	if (!calc_pose_data(           //
 	    r,                         //
 	    fov_source,                //
 	    fovs,                      //
 	    world_poses_scanout_begin, //
 	    world_poses_scanout_end,   //
 	    eye_poses,                 //
-	    render->r->view_count);    //
+	    render->r->view_count)) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
 
 	// Target Vulkan resources..
 	VkImage target_image = r->c->target->images[r->acquired_buffer].handle;
@@ -1144,14 +1161,14 @@ comp_renderer_draw(struct comp_renderer *r)
 	    &c->scratch);     //
 
 	bool use_compute = r->settings->use_compute;
+	slot->resources.profile_passes = timing && c->base.vk.features.timestamp_valid_bits > 0;
+	slot->resources.pass_count = 0;
 	struct render_gfx *render_g = &slot->gfx;
 	struct render_compute *render_c = &slot->compute;
 
 	res = VK_SUCCESS;
 	if (use_compute) {
-		render_c->pass_count = 0;
 		if (!render_compute_init(render_c, &c->nr)) goto frame_failed;
-		render_c->profile_passes = timing && c->base.vk.features.timestamp_valid_bits > 0;
 		res = dispatch_compute(r, render_c, frame_state, fov_source);
 	} else {
 		if (!render_gfx_init(render_g, &c->nr)) goto frame_failed;

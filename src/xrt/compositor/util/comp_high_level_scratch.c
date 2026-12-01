@@ -85,6 +85,7 @@ chl_scratch_ensure(struct chl_scratch *scratch,
 			return false;
 		}
 
+		scratch->view_count = i + 1;
 		for (uint32_t k = 0; k < COMP_SCRATCH_NUM_IMAGES; k++) {
 
 			/*
@@ -94,20 +95,17 @@ chl_scratch_ensure(struct chl_scratch *scratch,
 			 */
 			VkImageView target_image_view = chl_scratch_get_sample_view(scratch, i, k);
 
-			render_gfx_target_resources_init(  //
+			bret = render_gfx_target_resources_init(  //
 			    &scratch->views[i].targets[k], // rtr
 			    rr,                            // struct render_resources
 			    &scratch->render_pass,         // struct render_gfx_render_pass
 			    target_image_view,             // target
 			    extent);                       // extent
+			if (!bret) {
+				chl_scratch_free_resources(scratch, rr);
+				return false;
+			}
 		}
-
-		/*
-		 * Update the count, doing it this way means free_resources
-		 * will free the allocated images correctly. The count is one
-		 * more then the index.
-		 */
-		scratch->view_count = i + 1;
 	}
 
 	// Update the cached values.
@@ -124,7 +122,9 @@ chl_scratch_free_resources(struct chl_scratch *scratch, struct render_resources 
 
 	for (uint32_t i = 0; i < scratch->view_count; i++) {
 		for (uint32_t k = 0; k < COMP_SCRATCH_NUM_IMAGES; k++) {
-			render_gfx_target_resources_fini(&scratch->views[i].targets[k]);
+			if (scratch->views[i].targets[k].framebuffer) {
+				render_gfx_target_resources_fini(&scratch->views[i].targets[k]);
+			}
 		}
 
 		comp_scratch_single_images_free(&scratch->views[i].cssi, vk);

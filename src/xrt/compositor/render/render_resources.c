@@ -18,6 +18,7 @@
 
 #include "render/render_interface.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 
 /*
@@ -931,6 +932,33 @@ render_frame_resources_init(struct render_resources *r, struct render_frame_reso
 		VK_CHK_AND_RET(ret, "mapped_uniform(graphics)");
 	}
 	return vk_create_descriptor_pool(vk, &descriptors, &frame->descriptor_pool);
+}
+
+VkResult
+render_log_passes(struct render_resources *r, int64_t frame_id, bool compute)
+{
+	if (!r->frame->pass_count) {
+		return VK_SUCCESS;
+	}
+	struct vk_bundle *vk = r->vk;
+	uint64_t ticks[2 * RENDER_MAX_GPU_PASSES];
+	uint32_t n = r->frame->pass_count * 2;
+	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->frame->query_pool, 2, n, n * sizeof(*ticks),
+	                                            ticks, sizeof(*ticks), VK_QUERY_RESULT_64_BIT);
+	VK_CHK_AND_RET(ret, "vkGetQueryPoolResults(render passes)");
+	const uint64_t mask = UINT64_MAX >> (64 - r->vk->features.timestamp_valid_bits);
+	for (uint32_t i = 0; i < r->frame->pass_count; i++) {
+		uint64_t delta = (ticks[2 * i + 1] - ticks[2 * i]) & mask;
+		uint64_t ns = (uint64_t)((double)delta * r->vk->features.timestamp_period);
+		if (compute) {
+			fprintf(stderr, "A081_COMP_GPU_PASS frame=%" PRIi64 " pass=%s groups_x=%u groups_y=%u groups_z=%u gpu_ns=%" PRIu64 "\n",
+			        frame_id, r->frame->passes[i].name, r->frame->passes[i].x, r->frame->passes[i].y, r->frame->passes[i].z, ns);
+		} else {
+			fprintf(stderr, "A081_COMP_GFX_PASS frame=%" PRIi64 " pass=%s width=%u height=%u gpu_ns=%" PRIu64 "\n",
+			        frame_id, r->frame->passes[i].name, r->frame->passes[i].x, r->frame->passes[i].y, ns);
+		}
+	}
+	return VK_SUCCESS;
 }
 
 void

@@ -126,6 +126,7 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 	                           optional_device_extension_list.get(),
 	                           U_LOGGING_TRACE,
 	                           false /* only_compute_queue */,
+	                           false /* direct_display */,
 	                           true /*timeline_semaphore*/,
 	                           -1,
 	                           -1};

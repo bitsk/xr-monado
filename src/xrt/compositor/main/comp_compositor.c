@@ -764,6 +764,7 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    .optional_device_extensions = optional_device_ext_list,
 	    .log_level = c->settings.log_level,
 	    .only_compute_queue = c->settings.use_compute,
+	    .direct_display = strcmp(c->target_factory->identifier, "vk_display") == 0,
 	    .selected_gpu_index = c->settings.selected_gpu_index,
 	    .client_gpu_index = c->settings.client_gpu_index,
 	    .timeline_semaphore = true, // Flag is optional, not a hard requirement.
@@ -790,6 +791,8 @@ compositor_init_vulkan(struct comp_compositor *c)
 	static_assert(ARRAY_SIZE(vk_res.client_gpu_deviceLUID.data) == ARRAY_SIZE(c->settings.client_gpu_deviceLUID.data), "array size mismatch");
 	// clang-format on
 
+	c->settings.use_compute = vk_res.only_compute_queue;
+	comp_settings_set_formats(&c->settings);
 	c->settings.client_gpu_deviceUUID = vk_res.client_gpu_deviceUUID;
 	c->settings.selected_gpu_deviceUUID = vk_res.selected_gpu_deviceUUID;
 	c->settings.client_gpu_index = vk_res.client_gpu_index;

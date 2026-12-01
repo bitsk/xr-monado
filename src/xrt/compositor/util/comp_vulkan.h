@@ -50,6 +50,9 @@ struct comp_vulkan_arguments
 	//! Should we look for a queue with no graphics, only compute.
 	bool only_compute_queue;
 
+	//! Direct display may use its tile renderer on the verified Adreno 650.
+	bool direct_display;
+
 	//! Should we try to enable timeline semaphores if available
 	bool timeline_semaphore;
 
@@ -65,6 +68,8 @@ struct comp_vulkan_arguments
  */
 struct comp_vulkan_results
 {
+	bool only_compute_queue;
+
 	//! Vulkan physical device selected.
 	int selected_gpu_index;
 

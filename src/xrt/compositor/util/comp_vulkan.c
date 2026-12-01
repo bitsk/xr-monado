@@ -251,7 +251,7 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 }
 
 static VkResult
-create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
+create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args, bool only_compute_queue)
 {
 	VkResult ret;
 
@@ -266,8 +266,6 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
 	    VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT,     // Probably not as good but something.
 	    VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT,   // Default fallback.
 	};
-
-	const bool only_compute_queue = vk_args->only_compute_queue;
 
 	struct vk_device_features device_features = {
 	    .shader_image_gather_extended = true,
@@ -291,7 +289,6 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
 	for (size_t i = 0; i < ARRAY_SIZE(prios); i++) {
 		ret = vk_create_device(                  //
 		    vk,                                  //
-		    vk_args->selected_gpu_index,         //
 		    only_compute_queue,                  // compute_only
 		    prios[i],                            // global_priority
 		    vk_args->required_device_extensions, //
@@ -364,7 +361,22 @@ comp_vulkan_init_bundle(struct vk_bundle *vk,
 		return false;
 	}
 
-	ret = create_device(vk, vk_args);
+	ret = vk_select_physical_device(vk, vk_args->selected_gpu_index);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR_RET(vk, "vk_select_physical_device", "Failed to select compositor GPU.", ret);
+		return false;
+	}
+
+	bool only_compute = vk_args->only_compute_queue;
+	if (vk_args->direct_display && only_compute) {
+		VkPhysicalDeviceProperties properties;
+		vk->vkGetPhysicalDeviceProperties(vk->physical_device, &properties);
+		if (properties.vendorID == 0x5143 && properties.deviceID == 0x06050002) {
+			only_compute = false;
+		}
+	}
+	vk_res->only_compute_queue = only_compute;
+	ret = create_device(vk, vk_args, only_compute);
 	if (ret != VK_SUCCESS) {
 		// Error already reported.
 		return false;

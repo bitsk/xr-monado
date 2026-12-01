@@ -8,6 +8,8 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "subimage.inc.glsl"
 
 layout (binding = 0, std140) uniform Config
 {
@@ -108,9 +110,9 @@ void main ()
 		vec2 uv_sub = fma(sample_point, ubo.post_transform.zw, ubo.post_transform.xy);
 
 #ifdef DEBUG
-		out_color += texture(image, uv_sub) / 2.0;
+		out_color += sample_subimage(image, uv_sub, subimage_bounds(ubo.post_transform), false) / 2.0;
 #else
-		out_color = texture(image, uv_sub);
+		out_color = sample_subimage(image, uv_sub, subimage_bounds(ubo.post_transform), false);
 		out_color = clamp(out_color * ubo.color_scale + ubo.color_bias, 0.0, 1.0);
 	} else {
 		out_color = vec4(0, 0, 0, 0);

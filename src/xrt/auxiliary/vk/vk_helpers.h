@@ -874,13 +874,12 @@ struct vk_device_features
  * Creates a VkDevice and initialises the VkQueue.
  *
  * The @p vk_bundle must have been zero initialized, have the instance functions
- * loaded and a valid instance.
+ * loaded and a selected physical device.
  *
  * @ingroup aux_vk
  */
 XRT_CHECK_RESULT VkResult
 vk_create_device(struct vk_bundle *vk,
-                 int forced_index,
                  bool only_compute,
                  VkQueueGlobalPriorityEXT global_priority,
                  struct u_extension_list *required_device_ext_list,

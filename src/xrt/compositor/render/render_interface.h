@@ -81,8 +81,8 @@ extern "C" {
  * composition (which is this number divided by number of composition).
  */
 #define RENDER_MAX_LAYER_RUNS_SIZE (XRT_MAX_VIEWS)
-#define RENDER_MAX_COMPUTE_PASSES (XRT_MAX_VIEWS + 1)
-#define RENDER_QUERY_COUNT (2 + 2 * RENDER_MAX_COMPUTE_PASSES)
+#define RENDER_MAX_GPU_PASSES (XRT_MAX_VIEWS + 1)
+#define RENDER_QUERY_COUNT (2 + 2 * RENDER_MAX_GPU_PASSES)
 #define RENDER_MAX_LAYER_RUNS_COUNT(RENDER_RESOURCES) (RENDER_RESOURCES->view_count)
 
 //! Distortion image dimension in pixels
@@ -338,6 +338,13 @@ struct render_frame_resources
 	VkCommandPool cmd_pool;
 	VkCommandBuffer cmd;
 	VkQueryPool query_pool;
+	bool profile_passes;
+	uint32_t pass_count;
+	struct
+	{
+		const char *name;
+		uint32_t x, y, z;
+	} passes[RENDER_MAX_GPU_PASSES];
 	VkDescriptorPool descriptor_pool;
 	struct render_buffer gfx_ubo;
 	struct render_buffer layer_ubos[RENDER_MAX_LAYER_RUNS_SIZE];
@@ -885,7 +892,8 @@ struct render_gfx_mesh_ubo_data
 
 	// Only used for timewarp.
 	struct xrt_normalized_rect pre_transform;
-	struct xrt_matrix_4x4 transform;
+	struct xrt_matrix_4x4 transform_scanout_begin;
+	struct xrt_matrix_4x4 transform_scanout_end;
 };
 
 /*!
@@ -1046,6 +1054,7 @@ render_gfx_layer_quad_alloc_and_write(struct render_gfx *render,
  */
 bool
 render_gfx_begin_target(struct render_gfx *render,
+                        const char *pass_name,
                         struct render_gfx_target_resources *rtr,
                         const VkClearColorValue *color);
 
@@ -1152,13 +1161,6 @@ struct render_compute
 	//! Shared resources.
 	struct render_resources *r;
 
-	bool profile_passes;
-	uint32_t pass_count;
-	struct
-	{
-		const char *name;
-		uint32_t groups_x, groups_y, groups_z;
-	} passes[RENDER_MAX_COMPUTE_PASSES];
 
 	//! Layer descriptor set.
 	VkDescriptorSet layer_descriptor_sets[RENDER_MAX_LAYER_RUNS_SIZE];
@@ -1172,7 +1174,7 @@ struct render_compute
 };
 
 VkResult
-render_compute_log_passes(const struct render_compute *render, int64_t frame_id);
+render_log_passes(struct render_resources *r, int64_t frame_id, bool compute);
 
 /*!
  * Push data that is sent to the blit shader.

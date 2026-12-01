@@ -16,7 +16,8 @@ layout (binding = 1, std140) uniform Config
 
 	// Only used for timewarp.
 	vec4 pre_transform;
-	mat4 transform;
+	mat4 transform_scanout_begin;
+	mat4 transform_scanout_end;
 } ubo;
 
 layout (location = 0)  in vec4 in_pos_ruv;
@@ -24,6 +25,7 @@ layout (location = 1)  in vec4 in_guv_buv;
 layout (location = 0) out vec2 out_r_uv;
 layout (location = 1) out vec2 out_g_uv;
 layout (location = 2) out vec2 out_b_uv;
+layout (location = 3) flat out vec4 out_bounds;
 
 out gl_PerVertex
 {
@@ -51,7 +53,8 @@ vec2 transform_uv_timewarp(vec2 uv)
 	values.y = -values.y; // Flip to OpenXR coordinate system.
 
 	// Timewarp.
-	values = ubo.transform * values;
+	values = ubo.transform_scanout_begin * values * (1 - uv.y) +
+	         ubo.transform_scanout_end * values * uv.y;
 	values.xy = values.xy * (1.0 / max(values.w, 0.00001));
 
 	// From [-1, 1] to [0, 1]
@@ -91,6 +94,9 @@ void main()
 	g_uv = transform_uv(g_uv);
 	b_uv = transform_uv(b_uv);
 
+	vec2 first = ubo.post_transform.xy;
+	vec2 last = first + ubo.post_transform.zw;
+	out_bounds = vec4(min(first, last), max(first, last));
 	out_r_uv = r_uv;
 	out_g_uv = g_uv;
 	out_b_uv = b_uv;
