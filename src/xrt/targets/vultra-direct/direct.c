@@ -53,6 +53,11 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
 	}
+	if (!d->c->base.vk.features.dual_src_blend) {
+		U_LOG_E("Direct scene requires Vulkan dual-source blending");
+		ret = VK_ERROR_FEATURE_NOT_PRESENT;
+		goto fail;
+	}
 	struct xrt_hmd_parts *hmd = head->hmd;
 	if (hmd->distortion.mesh.stride != 8 * sizeof(float) || hmd->distortion.mesh.uv_channels_count != 3 ||
 	    hmd->distortion.mesh.index_count_total == 0 || hmd->distortion.mesh.vertex_count == 0) {

@@ -189,6 +189,7 @@ struct vk_bundle
 		uint32_t timestamp_valid_bits;
 
 		bool sampler_anisotropy;
+		bool dual_src_blend;
 
 		//! Were timeline semaphore requested, available, and enabled?
 		bool timeline_semaphore;
@@ -862,6 +863,7 @@ vk_select_physical_device(struct vk_bundle *vk, int forced_index);
 struct vk_device_features
 {
 	bool sampler_anisotropy;
+	bool dual_src_blend;
 	bool shader_image_gather_extended;
 	bool shader_storage_image_write_without_format;
 	bool null_descriptor;

@@ -754,6 +754,7 @@ filter_device_features(struct vk_bundle *vk,
 #endif
 
 	CHECK(sampler_anisotropy, physical_device_features.features.samplerAnisotropy);
+	CHECK(dual_src_blend, physical_device_features.features.dualSrcBlend);
 	CHECK(shader_image_gather_extended, physical_device_features.features.shaderImageGatherExtended);
 
 	CHECK(shader_storage_image_write_without_format,
@@ -880,6 +881,7 @@ vk_create_device(struct vk_bundle *vk,
 	struct vk_device_features device_features = {0};
 	filter_device_features(vk, vk->physical_device, optional_device_features, &device_features);
 	vk->features.sampler_anisotropy = device_features.sampler_anisotropy;
+	vk->features.dual_src_blend = device_features.dual_src_blend;
 	vk->features.timeline_semaphore = device_features.timeline_semaphore;
 	vk->features.synchronization_2 = device_features.synchronization_2;
 	vk->features.present_wait = device_features.present_wait;
@@ -1038,6 +1040,7 @@ vk_create_device(struct vk_bundle *vk,
 
 	VkPhysicalDeviceFeatures enabled_features = {
 	    .samplerAnisotropy = device_features.sampler_anisotropy,
+	    .dualSrcBlend = device_features.dual_src_blend,
 	    .shaderImageGatherExtended = device_features.shader_image_gather_extended,
 	    .shaderStorageImageWriteWithoutFormat = device_features.shader_storage_image_write_without_format,
 	};
