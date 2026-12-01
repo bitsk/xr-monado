@@ -121,6 +121,9 @@ struct phase_timing
 	int64_t cpu_budget_ns;
 	int64_t last_target_ns;
 	int64_t last_vblank_ns;
+	//! Recent FIRST_PIXEL_OUT wake times. These are upper bounds on scan start.
+	int64_t scan_observations[32];
+	unsigned next_scan_observation;
 	int64_t last_observed_id;
 	int64_t fifo_delay_ns;
 
@@ -190,6 +193,7 @@ pc_begin_session(struct u_pacing_compositor *upc)
 	struct phase_timing *ft = phase_timing(upc);
 	ft->last_target_ns = 0;
 	ft->last_vblank_ns = 0;
+	U_ZERO_ARRAY(ft->scan_observations);
 	ft->fifo_delay_ns = 0;
 	ft->last_observed_id = ft->frame_id_generator;
 	ft->cpu_budget_ns = 0;
@@ -461,7 +465,21 @@ pc_update_vblank_from_display_control(struct u_pacing_compositor *upc, int64_t l
 
 	// This time is the host observation of FIRST_PIXEL_OUT, not an optical measurement.
 	ft->last_vblank_ns = last_vblank_ns;
-	ft->last_present_time_ns = MAX(ft->last_present_time_ns, last_vblank_ns);
+	// A late fence waiter cannot move the display clock. Project recent real
+	// observations by whole refresh periods and keep the tightest upper bound.
+	const int64_t period = ft->frame_period_ns;
+	const unsigned history = ARRAY_SIZE(ft->scan_observations);
+	ft->scan_observations[ft->next_scan_observation++ % history] = last_vblank_ns;
+	int64_t edge = last_vblank_ns;
+	for (unsigned i = 0; i < history; ++i) {
+		int64_t observed = ft->scan_observations[i];
+		int64_t age = last_vblank_ns - observed;
+		if (observed && age < history * period) {
+			int64_t scans = (age + period / 2) / period;
+			edge = MIN(edge, observed + scans * period);
+		}
+	}
+	ft->last_present_time_ns = MAX(ft->last_present_time_ns, edge);
 }
 
 static void

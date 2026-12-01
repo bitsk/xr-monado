@@ -515,3 +515,27 @@ TEST_CASE("FIFO scan feedback corrects display prediction independently of rende
 	CHECK(resumed.predicted_display_time_ns - resumed.desired_present_time_ns == offset);
 	u_pc_destroy(&upc);
 }
+
+TEST_CASE("FIRST_PIXEL_OUT thread wake jitter does not shift the next display target")
+{
+	constexpr int64_t period = 11112963, start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	auto next_target = [&](int64_t observation) {
+		u_pc_update_vblank_from_display_control(upc, observation);
+		CompositorPredictions p;
+		u_pc_predict(upc, observation, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p.desired_present_time_ns;
+	};
+	// A physical display cannot enter vblank later just because its waiter
+	// was delayed. Also cover a missed notification and expiry after a pause.
+	CHECK(next_target(start + 40000) == start + period + 40000);
+	CHECK(next_target(start + period + 1900000) == start + 2 * period + 40000);
+	CHECK(next_target(start + 3 * period + 20000) == start + 4 * period + 20000);
+	CHECK(next_target(start + 50 * period + 700000) == start + 51 * period + 700000);
+	upc->begin_session(upc);
+	CHECK(next_target(start + 51 * period + 1200000) == start + 52 * period + 1200000);
+	u_pc_destroy(&upc);
+}
