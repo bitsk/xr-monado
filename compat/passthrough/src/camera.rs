@@ -475,6 +475,11 @@ impl Passthrough {
                 && dir.mode() & 0o027 == 0,
             "direct QSP1 directory must be root-owned and accessible only to the renderer group"
         );
+        // Decoded and raw snapshot memory belongs to the compositor, including
+        // when an application owned by the same desktop UID terminates it.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("disable QSP1 compositor core dumps");
+        }
         Self::new(gpu, config, None, 2)
     }
 
