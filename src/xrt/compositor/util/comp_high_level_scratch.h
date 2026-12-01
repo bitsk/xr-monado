@@ -48,8 +48,8 @@ struct chl_scratch
 	//! The extent used to create the images.
 	VkExtent2D extent;
 
-	//! Format requested.
-	VkFormat format;
+	//! Compute squash writes through a storage view.
+	bool use_compute;
 
 	//! Has the render pass been initialized.
 	bool render_pass_initialized;
@@ -83,7 +83,7 @@ chl_scratch_ensure(struct chl_scratch *scratch,
                    struct render_resources *rr,
                    uint32_t view_count,
                    VkExtent2D extent,
-                   const VkFormat format);
+                   bool use_compute);
 
 /*!
  * Free all Vulkan resources that this scratch has created.

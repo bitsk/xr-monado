@@ -735,7 +735,7 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	    &c->nr,                     // struct render_resources
 	    c->nr.view_count,           // view_count
 	    scratch_extent,             // extent
-	    VK_FORMAT_R8G8B8A8_SRGB);   // format
+	    r->settings->use_compute);  // use_compute
 	if (!bret) {
 		COMP_ERROR(c, "chl_scratch_ensure: false");
 		return false;

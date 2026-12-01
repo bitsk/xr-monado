@@ -36,7 +36,7 @@ chl_scratch_ensure(struct chl_scratch *scratch,
                    struct render_resources *rr,
                    uint32_t view_count,
                    VkExtent2D extent,
-                   const VkFormat format)
+                   bool use_compute)
 {
 	struct vk_bundle *vk = rr->vk;
 	bool bret = false;
@@ -45,7 +45,7 @@ chl_scratch_ensure(struct chl_scratch *scratch,
 	if (scratch->view_count == view_count &&       //
 	    scratch->extent.width == extent.width &&   //
 	    scratch->extent.height == extent.height && //
-	    scratch->format == format) {
+	    scratch->use_compute == use_compute) {
 		return true;
 	}
 
@@ -56,7 +56,7 @@ chl_scratch_ensure(struct chl_scratch *scratch,
 	bret = render_gfx_render_pass_init(            //
 	    &scratch->render_pass,                     // rgrp
 	    rr,                                        // struct render_resources
-	    format,                                    // format
+	    VK_FORMAT_R8G8B8A8_SRGB,                   // format
 	    VK_ATTACHMENT_LOAD_OP_CLEAR,               // load_op
 	    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL); // final_layout
 	if (!bret) {
@@ -71,15 +71,8 @@ chl_scratch_ensure(struct chl_scratch *scratch,
 		// Helper.
 		struct comp_scratch_single_images *cssi = &scratch->views[i].cssi;
 
-		if (format == VK_FORMAT_R8G8B8A8_SRGB) {
-			// Special creation function for the mutable format.
-			bret = comp_scratch_single_images_ensure_mutable(cssi, vk, extent);
-		} else {
-			bret = comp_scratch_single_images_ensure(cssi, vk, extent, format);
-		}
-
-		if (!bret) {
-			VK_ERROR(vk, "comp_scratch_single_images_ensure[_mutable]: false");
+		if (!comp_scratch_single_images_ensure(cssi, vk, extent, use_compute)) {
+			VK_ERROR(vk, "comp_scratch_single_images_ensure: false");
 			// Free any that has already been allocated.
 			chl_scratch_free_resources(scratch, rr);
 			return false;
@@ -110,7 +103,7 @@ chl_scratch_ensure(struct chl_scratch *scratch,
 
 	// Update the cached values.
 	scratch->extent = extent;
-	scratch->format = format;
+	scratch->use_compute = use_compute;
 
 	return true;
 }
@@ -134,7 +127,6 @@ chl_scratch_free_resources(struct chl_scratch *scratch, struct render_resources 
 	scratch->view_count = 0;
 	scratch->extent.width = 0;
 	scratch->extent.height = 0;
-	scratch->format = VK_FORMAT_UNDEFINED;
 
 	// Do this after the image targets as they reference the render pass.
 	if (scratch->render_pass_initialized) {

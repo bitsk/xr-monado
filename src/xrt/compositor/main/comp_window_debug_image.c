@@ -142,7 +142,7 @@ target_create_images(struct comp_target *ct,
 	}
 
 	// Do the allocation.
-	if (!comp_scratch_single_images_ensure_mutable(&dit->target, vk, create_info->extent)) {
+	if (!comp_scratch_single_images_ensure(&dit->target, vk, create_info->extent, true)) {
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
