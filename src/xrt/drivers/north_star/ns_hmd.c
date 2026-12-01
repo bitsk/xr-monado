@@ -540,7 +540,10 @@ ns_hmd_create(const cJSON *config_json)
 	uint64_t end;
 
 	start = os_monotonic_get_ns();
-	u_distortion_mesh_fill_in_compute(&ns->base);
+	if (u_distortion_mesh_fill_in_compute(&ns->base, NULL) != XRT_SUCCESS) {
+		ns_hmd_destroy(&ns->base);
+		return NULL;
+	}
 	end = os_monotonic_get_ns();
 
 	float diff = (end - start);

@@ -291,7 +291,10 @@ svr_hmd_create(struct svr_two_displays_distortion *distortion)
 	uint64_t end;
 
 	start = os_monotonic_get_ns();
-	u_distortion_mesh_fill_in_compute(&svr->base);
+	if (u_distortion_mesh_fill_in_compute(&svr->base, NULL) != XRT_SUCCESS) {
+		svr_hmd_destroy(&svr->base);
+		return NULL;
+	}
 	end = os_monotonic_get_ns();
 
 	float diff = (end - start);

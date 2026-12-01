@@ -913,7 +913,9 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 	hmd->base.hmd->distortion.models = XRT_DISTORTION_MODEL_COMPUTE;
 	hmd->base.hmd->distortion.preferred = XRT_DISTORTION_MODEL_COMPUTE;
 	hmd->base.compute_distortion = rift_hmd_compute_distortion;
-	u_distortion_mesh_fill_in_compute(&hmd->base);
+	if (u_distortion_mesh_fill_in_compute(&hmd->base, NULL) != XRT_SUCCESS) {
+		goto error;
+	}
 
 	hmd->log_level = debug_get_log_option_rift_log();
 

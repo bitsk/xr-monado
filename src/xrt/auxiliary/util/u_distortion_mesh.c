@@ -9,6 +9,7 @@
  */
 
 #include "util/u_misc.h"
+#include "util/u_logging.h"
 #include "util/u_frame.h"
 #include "util/u_debug.h"
 #include "util/u_format.h"
@@ -34,8 +35,8 @@ index_for(int row, int col, uint32_t stride, uint32_t offset)
 	return row * stride + col + offset;
 }
 
-static void
-run_func(struct xrt_device *xdev, func_calc calc, struct xrt_hmd_parts *target, uint32_t num)
+static xrt_result_t
+run_func(struct xrt_device *xdev, func_calc calc, struct xrt_hmd_parts *target, uint32_t num, const float *axis)
 {
 	assert(calc != NULL);
 
@@ -49,36 +50,45 @@ run_func(struct xrt_device *xdev, func_calc calc, struct xrt_hmd_parts *target, 
 	uint32_t vert_cols = cells_cols + 1;
 	uint32_t vert_rows = cells_rows + 1;
 
+	// Vertex IDs in the triangle strips use signed 32-bit indices.
+	if (num == 0 || num > UINT16_MAX || (uint64_t)vert_cols * vert_cols * view_count > INT32_MAX) {
+		U_LOG_E("Unsupported distortion grid: %u cells per axis, %u views", num, view_count);
+		return XRT_ERROR_ALLOCATION;
+	}
 	uint32_t vertex_count_per_view = vert_rows * vert_cols;
 	uint32_t vertex_count = vertex_count_per_view * view_count;
 
 	uint32_t uv_channels_count = 3;
 	uint32_t stride_in_floats = 2 + uv_channels_count * 2;
-	uint32_t float_count = vertex_count * stride_in_floats;
 
-	float *verts = U_TYPED_ARRAY_CALLOC(float, float_count);
+	float *verts = (float *)calloc(vertex_count, stride_in_floats * sizeof(float));
+	if (!verts) {
+		U_LOG_E("Distortion mesh allocation failed for %u vertices", vertex_count);
+		return XRT_ERROR_ALLOCATION;
+	}
 
 	// Setup the vertices for all views.
-	uint32_t i = 0;
+	size_t i = 0;
 	for (uint32_t view = 0; view < view_count; view++) {
 		vertex_offsets[view] = i / stride_in_floats;
 
 		for (uint32_t r = 0; r < vert_rows; r++) {
 			// This goes from 0 to 1.0 inclusive.
-			float v = (float)r / (float)cells_rows;
+			float v = axis ? axis[r] : (float)r / (float)cells_rows;
 
 			for (uint32_t c = 0; c < vert_cols; c++) {
 				// This goes from 0 to 1.0 inclusive.
-				float u = (float)c / (float)cells_cols;
+				float u = axis ? axis[c] : (float)c / (float)cells_cols;
 
 				// Make the position in the range of [-1, 1]
 				verts[i + 0] = u * 2.0f - 1.0f;
 				verts[i + 1] = v * 2.0f - 1.0f;
 
-				if (calc(xdev, view, u, v, (struct xrt_uv_triplet *)&verts[i + 2]) != XRT_SUCCESS) {
-					// bail on error, without updating
-					// distortion.preferred
-					return;
+				xrt_result_t result = calc(xdev, view, u, v, (struct xrt_uv_triplet *)&verts[i + 2]);
+				if (result != XRT_SUCCESS) {
+					U_LOG_E("Distortion lookup failed for view %u at vertex (%u, %u): %d", view, c, r, result);
+					free(verts);
+					return result;
 				}
 
 				i += stride_in_floats;
@@ -89,6 +99,11 @@ run_func(struct xrt_device *xdev, func_calc calc, struct xrt_hmd_parts *target, 
 	uint32_t index_count_per_view = cells_rows * (vert_cols * 2 + 2);
 	uint32_t index_count_total = index_count_per_view * view_count;
 	int *indices = U_TYPED_ARRAY_CALLOC(int, index_count_total);
+	if (!indices) {
+		U_LOG_E("Distortion mesh allocation failed for %u indices", index_count_total);
+		free(verts);
+		return XRT_ERROR_ALLOCATION;
+	}
 
 	// Set up indices for all views.
 	i = 0;
@@ -123,6 +138,7 @@ run_func(struct xrt_device *xdev, func_calc calc, struct xrt_hmd_parts *target, 
 		target->distortion.mesh.index_counts[view] = index_count_per_view;
 		target->distortion.mesh.index_offsets[view] = index_offsets[view];
 	}
+	return XRT_SUCCESS;
 }
 
 void
@@ -556,18 +572,21 @@ u_distortion_mesh_none(struct xrt_device *xdev, uint32_t view, float u, float v,
 	return XRT_SUCCESS;
 }
 
-void
+xrt_result_t
 u_distortion_mesh_fill_in_none(struct xrt_device *xdev)
 {
 	struct xrt_hmd_parts *target = xdev->hmd;
 
 	// Do the generation.
-	run_func(xdev, u_distortion_mesh_none, target, 1);
+	xrt_result_t result = run_func(xdev, u_distortion_mesh_none, target, 1, NULL);
+	if (result != XRT_SUCCESS) {
+		return result;
+	}
 
 	// Make the target mostly usable.
 	target->distortion.models |= XRT_DISTORTION_MODEL_NONE;
-	target->distortion.models |= XRT_DISTORTION_MODEL_MESHUV;
 	target->distortion.preferred = XRT_DISTORTION_MODEL_MESHUV;
+	return XRT_SUCCESS;
 }
 
 void
@@ -594,18 +613,20 @@ u_distortion_mesh_set_none(struct xrt_device *xdev)
  *
  */
 
-void
-u_distortion_mesh_fill_in_compute(struct xrt_device *xdev)
+xrt_result_t
+u_distortion_mesh_fill_in_compute(struct xrt_device *xdev, const struct u_distortion_mesh_grid *grid)
 {
-	func_calc calc = xdev->compute_distortion;
-	if (calc == NULL) {
-		u_distortion_mesh_fill_in_none(xdev);
-		return;
+	if (xdev->compute_distortion == NULL) {
+		U_LOG_E("Distortion mesh requires a device lookup function");
+		return XRT_ERROR_NOT_IMPLEMENTED;
 	}
-
-	struct xrt_hmd_parts *target = xdev->hmd;
-
-	uint32_t num = (uint32_t)debug_get_num_option_mesh_size();
-
-	run_func(xdev, calc, target, num);
+	if (grid) {
+		return run_func(xdev, xdev->compute_distortion, xdev->hmd, grid->cells, grid->axis);
+	}
+	int64_t cells = debug_get_num_option_mesh_size();
+	if (cells <= 0 || cells >= INT32_MAX) {
+		U_LOG_E("Invalid configured distortion mesh size: %" PRIi64, cells);
+		return XRT_ERROR_ALLOCATION;
+	}
+	return run_func(xdev, xdev->compute_distortion, xdev->hmd, (uint32_t)cells, NULL);
 }

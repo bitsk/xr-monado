@@ -1972,7 +1972,10 @@ wmr_hmd_create(enum wmr_headset_type hmd_type,
 	wh->base.hmd->distortion.models = XRT_DISTORTION_MODEL_COMPUTE;
 	wh->base.hmd->distortion.preferred = XRT_DISTORTION_MODEL_COMPUTE;
 	wh->base.compute_distortion = compute_distortion_wmr;
-	u_distortion_mesh_fill_in_compute(&wh->base);
+	if (u_distortion_mesh_fill_in_compute(&wh->base, NULL) != XRT_SUCCESS) {
+		wmr_hmd_destroy(&wh->base);
+		return;
+	}
 
 	// Set initial HMD screen power state.
 	wh->hmd_screen_enable = true;
