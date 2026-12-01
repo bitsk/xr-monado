@@ -8,6 +8,8 @@
  * @ingroup aux_vk
  */
 
+#include "os/os_time.h"
+#include "util/u_time.h"
 #include "vk/vk_cmd.h"
 
 
@@ -102,8 +104,6 @@ vk_cmd_end_submit_wait_and_free_cmd_buffer_locked(struct vk_bundle *vk,
 {
 	VkFence fence;
 	VkResult ret;
-	int wait_attempts = 0;
-	int max_wait_attempts = 10;
 
 	// Finish the command buffer first, the command buffer pool lock needs to be held.
 	ret = vk->vkEndCommandBuffer(cmd_buffer);
@@ -139,22 +139,23 @@ vk_cmd_end_submit_wait_and_free_cmd_buffer_locked(struct vk_bundle *vk,
 		goto out_fence;
 	}
 
-	// Then wait for the fence.
-	do {
-		wait_attempts++;
-		ret = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, 1000000000);
-		if (ret != VK_TIMEOUT) {
-			break;
+	// A caller can destroy its image and staging memory as soon as we return.
+	// Report a missed deadline, but keep ownership until this submission retires.
+	ret = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, 10ULL * U_TIME_1S_IN_NS);
+	VkResult wait_result = ret;
+	while (wait_result != VK_SUCCESS && wait_result != VK_ERROR_DEVICE_LOST) {
+		VK_ERROR(vk, "Immediate submission still owns its resources after vkWaitForFences: %s",
+		         vk_result_string(wait_result));
+		if (wait_result < 0) {
+			// A driver allocation error can return immediately while work is still pending.
+			os_nanosleep(U_TIME_1S_IN_NS);
 		}
-		VK_WARN(vk, "vkWaitForFences not finished after %i attempt(s)...", wait_attempts);
-	} while (wait_attempts < max_wait_attempts);
-
-	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkWaitForFences: %s", vk_result_string(ret));
-		goto out_fence;
+		wait_result = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, UINT64_MAX);
 	}
-
-	// Yes fall through.
+	if (wait_result == VK_ERROR_DEVICE_LOST) {
+		VK_ERROR(vk, "Immediate submission lost its device");
+		ret = wait_result;
+	}
 
 out_fence:
 	vk->vkDestroyFence(vk->device, fence, NULL);
