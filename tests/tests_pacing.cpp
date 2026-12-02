@@ -473,6 +473,31 @@ TEST_CASE("Display phase pacer follows completed GPU work and reports missed ref
 	u_pc_destroy(&upc);
 }
 
+TEST_CASE("Late warp targets the next physical scan when the scene budget exceeds its remaining time")
+{
+	const int64_t period = 11112963;
+	const int64_t start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	u_pc_phase_scan_every_vblank(upc);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto first = predict(start);
+	auto next_scan = first.desired_present_time_ns + period;
+	auto late = predict(next_scan - 1000000);
+	CHECK(late.desired_present_time_ns == next_scan);
+	CHECK(late.wake_up_time_ns >= next_scan - 1000000);
+	auto missed = predict(next_scan + 2 * period);
+	CHECK(missed.desired_present_time_ns == next_scan + 3 * period);
+	CHECK(missed.predicted_display_period_ns == 3 * period);
+	u_pc_destroy(&upc);
+}
+
 TEST_CASE("FIFO scan feedback corrects display prediction independently of render scheduling")
 {
 	const int64_t period = 11112963;

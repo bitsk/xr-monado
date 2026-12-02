@@ -755,6 +755,10 @@ u_pc_display_timing_create(int64_t estimated_frame_period_ns,
 xrt_result_t
 u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc);
 
+//! Select fixed scan opportunities for a phase pacer with a separate late-warp producer.
+void
+u_pc_phase_scan_every_vblank(struct u_pacing_compositor *upc);
+
 /*!
  * Creates a new application pacing factory helper.
  *

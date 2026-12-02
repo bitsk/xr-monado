@@ -537,6 +537,9 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 			                                    &cts->upc);
 		} else {
 			result = u_pc_phase_create(ct->c->frame_interval_ns, now_ns, &cts->upc);
+			if (result == XRT_SUCCESS && ct->c->direct_atw) {
+				u_pc_phase_scan_every_vblank(cts->upc);
+			}
 		}
 		if (result != XRT_SUCCESS) {
 			COMP_ERROR(ct->c, "Creating compositor pacer failed: %d", result);

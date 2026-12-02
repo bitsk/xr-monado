@@ -120,6 +120,7 @@ struct phase_timing
 	int64_t last_completion_ns;
 	int64_t cpu_budget_ns;
 	int64_t last_target_ns;
+	bool scan_every_vblank;
 	int64_t last_vblank_ns;
 	//! Recent FIRST_PIXEL_OUT wake times. These are upper bounds on scan start.
 	int64_t scan_observations[32];
@@ -329,13 +330,17 @@ pc_predict(struct u_pacing_compositor *upc,
 	int64_t period = ft->frame_period_ns;
 	int64_t gpu_budget = atomic_load_explicit(&ft->gpu_budget_ns, memory_order_relaxed);
 	int64_t lead = MIN(2 * period, gpu_budget + ft->cpu_budget_ns + U_TIME_HALF_MS_IN_NS);
-	int64_t earliest = MAX(now_ns + lead, ft->last_target_ns + period / 2);
+	// An independent warp can still meet the next scan after a heavy source
+	// frame. Its queue/fence budget controls wake-up lead. Counting that lead
+	// again when choosing a scan would deliberately skip a display interval.
+	int64_t margin = ft->scan_every_vblank && ft->last_target_ns ? U_TIME_HALF_MS_IN_NS : lead;
+	int64_t earliest = MAX(now_ns + margin, ft->last_target_ns + period / 2);
 	int64_t phase = ft->last_present_time_ns;
 	int64_t steps = MAX(INT64_C(0), (earliest - phase + period - 1) / period);
 	int64_t desired_present_time_ns = phase + steps * period;
 	int64_t predicted_display_time_ns = calc_display_time(ft, desired_present_time_ns + ft->fifo_delay_ns);
 
-	int64_t wake_up_time_ns = desired_present_time_ns - lead;
+	int64_t wake_up_time_ns = MAX(now_ns, desired_present_time_ns - lead);
 	int64_t present_slop_ns = U_TIME_HALF_MS_IN_NS;
 	int64_t observed = atomic_load_explicit(&ft->completion_interval_ns, memory_order_relaxed);
 	int64_t target_interval = ft->last_target_ns ? desired_present_time_ns - ft->last_target_ns : period;
@@ -531,6 +536,12 @@ pc_destroy(struct u_pacing_compositor *upc)
  * 'Exported' functions.
  *
  */
+
+void
+u_pc_phase_scan_every_vblank(struct u_pacing_compositor *upc)
+{
+	phase_timing(upc)->scan_every_vblank = true;
+}
 
 xrt_result_t
 u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc)
