@@ -28,6 +28,8 @@ void *xros_qsp1_create(PFN_vkGetInstanceProcAddr gpa, uint64_t instance, uint64_
                        uint64_t device, uint32_t family, const char *config_path);
 void xros_qsp1_visible(void *camera, bool visible);
 bool xros_qsp1_requested(void *camera);
+/* Classified from the last decoded stereo pair, before UI composition. */
+bool xros_qsp1_dim(const void *camera);
 
 /* Record camera decode before the display pass. The previous use of slot must
  * have completed. Returns 1 for a fresh pair, 0 for closed or stale, -1 on error. */

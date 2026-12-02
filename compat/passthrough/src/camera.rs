@@ -255,6 +255,7 @@ struct Frame {
     raw: Vec<u8>,
 }
 struct Stereo {
+    dim: bool,
     frames: [Arc<Frame>; 2],
     gains: [f32; 3],
 }
@@ -392,6 +393,7 @@ fn accumulate_colour_samples(
     black: u16,
     sums: &mut [f64; 3],
     count: &mut u32,
+    central_green: &mut [u64; 2],
 ) {
     let sample = |x: usize, y: usize| -> u16 {
         let at = y * frame.stride + (x / 4) * 5;
@@ -409,6 +411,10 @@ fn accumulate_colour_samples(
                 ((u32::from(v.saturating_sub(black)) * 255) / u32::from(1023 - black)).min(255)
                     as u8
             });
+            if x >= width / 4 && x < width - width / 4 && y >= height / 4 && y < height - height / 4 {
+                central_green[0] += u64::from(rgb[1]);
+                central_green[1] += 1;
+            }
             if rgb.iter().all(|v| *v > 6 && *v < 225) {
                 for c in 0..3 {
                     sums[c] += f64::from(rgb[c]);
@@ -435,6 +441,7 @@ pub struct Passthrough {
     worker: Option<thread::JoinHandle<Result<()>>>,
     received: [u64; 2],
     initialized: bool,
+    pub dim: bool,
     uploaded_frames: u64,
     width: usize,
     height: usize,
@@ -576,6 +583,7 @@ impl Passthrough {
             worker: None,
             received: [0; 2],
             initialized: false,
+            dim: false,
             uploaded_frames: 0,
             width,
             height,
@@ -684,6 +692,7 @@ impl Passthrough {
         p.worker = Some(thread::spawn(move || -> Result<()> {
             let mut frames: [Option<Arc<Frame>>; 2] = [None, None];
             let mut gains = config.colour_gain;
+            let mut dim = false;
             let mut next_balance = 0;
             let mut request = None;
             while !stop.load(Ordering::Acquire) {
@@ -734,8 +743,10 @@ impl Passthrough {
                 {
                     let now = now_ns();
                     // Keep adaptation time stable as source frame rate increases.
-                    if config.white_balance == "gray-world" && now >= next_balance {
-                        next_balance = now + 33_333_333;
+                    if now >= next_balance {
+                        let balance = config.white_balance == "gray-world";
+                        next_balance = now + if balance { 33_333_333 } else { 250_000_000 };
+                        let mut central_green = [0_u64; 2];
                         let mut sums = [0.; 3];
                         let mut count = 0;
                         for (eye, frame) in frames.iter().enumerate() {
@@ -747,11 +758,18 @@ impl Passthrough {
                                 config.black_level_10bit,
                                 &mut sums,
                                 &mut count,
+                                &mut central_green,
                             );
                             stats.cpu_ns[eye]
                                 .fetch_add(now_ns().saturating_sub(started), Ordering::Relaxed);
                         }
-                        if count > 100 && sums.iter().all(|v| *v > 0.) {
+                        if central_green[1] > 0 {
+                            // Black-subtracted linear RAW. Use the middle half of each eye
+                            // and hysteresis so bright UI never feeds back into the meter.
+                            let level = central_green[0] as f64 / central_green[1] as f64;
+                            dim = level < if dim { 48. } else { 30. };
+                        }
+                        if balance && count > 100 && sums.iter().all(|v| *v > 0.) {
                             for c in 0..3 {
                                 let target = (sums[1] / sums[c]).clamp(0.5, 4.) as f32
                                     * config.colour_gain[c];
@@ -760,6 +778,7 @@ impl Passthrough {
                         }
                     }
                     *latest.lock().expect("QSP1 producer mailbox") = Some(Stereo {
+                        dim,
                         frames: [
                             Arc::clone(frames[0].as_ref().expect("fresh left frame")),
                             Arc::clone(frames[1].as_ref().expect("fresh right frame")),
@@ -885,7 +904,7 @@ impl Passthrough {
             .reads
             .each_ref()
             .map(|x| x.load(Ordering::Relaxed));
-        serde_json::json!({"source":"QSP1","decode":"gpu-raw10","reported_monotonic_ns":now_ns(),"size_per_eye":[self.width,self.height],"slots_left_right":[4,5],"white_balance":self.white_balance,"colour_gain":self.gains,
+        serde_json::json!({"source":"QSP1","decode":"gpu-raw10","reported_monotonic_ns":now_ns(),"size_per_eye":[self.width,self.height],"slots_left_right":[4,5],"white_balance":self.white_balance,"colour_gain":self.gains,"dim_environment":self.dim,
             "active":self.active(),"uploaded_frames":self.uploaded_frames,"uploaded_distinct_source_frames":self.uploaded_distinct,"submitted_distinct_source_frames":self.submitted_distinct,"submitted_render_frames":self.submitted_render_frames,
             "source_generation":self.uploaded_ids.map(|x|x.0),"source_sequence":self.uploaded_ids.map(|x|x.1),"raw_reads":reads,"average_raw_read_cpu_ms":std::array::from_fn::<_,2,_>(|i|if reads[i]==0 {0.}else{self.stats.cpu_ns[i].load(Ordering::Relaxed) as f64/reads[i] as f64/1e6}),
             "received_monotonic_ns":self.received,"age_ms":self.received.map(|t|if t==0 {None}else{Some(now_ns().saturating_sub(t) as f64/1e6)}),"pair_dq_delta_ms":self.received[0].abs_diff(self.received[1]) as f64/1e6,
@@ -1051,6 +1070,7 @@ impl Passthrough {
                     mask |= 1 << i;
                 }
             }
+            self.dim = stereo.dim;
             self.gains = stereo.gains;
             self.coefficients[40..43].copy_from_slice(&stereo.gains);
         }

@@ -5,6 +5,7 @@ extern "C" {
 void *xros_direct_camera_create(PFN_vkGetInstanceProcAddr, uint64_t, uint64_t, uint64_t, uint32_t, const char *);
 void xros_direct_camera_visible(void *, bool);
 bool xros_direct_camera_requested(void *);
+bool xros_direct_camera_dim(const void *);
 int32_t xros_direct_camera_prepare(void *, uint64_t, uint32_t, struct xros_qsp1_frame *);
 void xros_direct_camera_destroy(void *);
 }
@@ -26,6 +27,12 @@ extern "C" __attribute__((visibility("default"))) bool
 xros_qsp1_requested(void *camera)
 {
     return xros_direct_camera_requested(camera);
+}
+
+extern "C" __attribute__((visibility("default"))) bool
+xros_qsp1_dim(const void *camera)
+{
+    return xros_direct_camera_dim(camera);
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t

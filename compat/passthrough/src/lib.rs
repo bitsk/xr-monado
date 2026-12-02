@@ -312,6 +312,11 @@ pub unsafe extern "C" fn xros_direct_camera_prepare(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn xros_direct_camera_dim(camera: *const c_void) -> bool {
+    unsafe { (*camera.cast::<camera::Passthrough>()).dim }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn xros_direct_camera_destroy(camera: *mut c_void) {
     drop(Box::from_raw(camera.cast::<camera::Passthrough>()));
 }
