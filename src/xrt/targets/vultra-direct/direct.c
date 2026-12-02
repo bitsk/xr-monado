@@ -96,6 +96,12 @@ vultra_direct_ffr_state(struct vultra_direct *d)
 	return comp_direct_ffr_state(d->c->r);
 }
 
+VkFramebuffer
+vultra_direct_controller_target(struct vultra_direct *d, uint32_t image)
+{
+	return comp_direct_controller_target(d->c->r, image);
+}
+
 VkRenderPass
 vultra_direct_controller_pass(struct vultra_direct *d)
 {

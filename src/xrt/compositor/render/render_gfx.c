@@ -993,6 +993,11 @@ render_gfx_target_resources_init(struct render_gfx_target_resources *rtr,
 	    &rtr->framebuffer);   // out_external_framebuffer
 	VK_CHK_WITH_GOTO(ret, "create_framebuffer", fail);
 	VK_NAME_FRAMEBUFFER(vk, rtr->framebuffer, "render_gfx_target_resources framebuffer");
+	if (rgrp->overlay_pass) {
+		ret = create_framebuffer(vk, target, rtr->depth_view, VK_NULL_HANDLE, rgrp->overlay_pass,
+		                         extent.width, extent.height, &rtr->overlay_framebuffer);
+		VK_CHK_WITH_GOTO(ret, "create full-rate late controller framebuffer", fail);
+	}
 
 	// Set fields.
 	rtr->rgrp = rgrp;
@@ -1010,6 +1015,7 @@ render_gfx_target_resources_fini(struct render_gfx_target_resources *rtr)
 {
 	struct vk_bundle *vk = vk_from_rtr(rtr);
 
+	D(Framebuffer, rtr->overlay_framebuffer);
 	D(Framebuffer, rtr->framebuffer);
 	D(ImageView, rtr->depth_view);
 	D(Image, rtr->depth_image);

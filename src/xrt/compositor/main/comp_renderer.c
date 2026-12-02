@@ -616,8 +616,9 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 			VK_CHK_AND_RET(ret, "direct panel overwrite pass");
 			r->controller_pass.r = &r->c->nr;
 			ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_LOAD,
-			                                    r->c->target->final_layout, true, density, &r->controller_pass.render_pass);
+			                                    r->c->target->final_layout, true, false, &r->controller_pass.render_pass);
 			VK_CHK_AND_RET(ret, "direct late controller overlay");
+			r->target_render_pass.overlay_pass = r->controller_pass.render_pass;
 			r->overwrite_targets = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
 			if (!r->overwrite_targets) return VK_ERROR_OUT_OF_HOST_MEMORY;
 		} else if (!render_gfx_render_pass_init(&r->target_render_pass, &r->c->nr, r->c->target->format,
@@ -1413,6 +1414,12 @@ comp_direct_scanout(struct comp_renderer *r, struct vultra_direct_scanout *out)
 	    .has_vblank_counter = ct->has_vblank_counter,
 	};
 	return VK_SUCCESS;
+}
+
+VkFramebuffer
+comp_direct_controller_target(struct comp_renderer *r, uint32_t image)
+{
+	return image < r->buffer_count ? r->rtr_array[image].overlay_framebuffer : VK_NULL_HANDLE;
 }
 
 VkRenderPass

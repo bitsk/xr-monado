@@ -75,6 +75,9 @@ vultra_direct_ffr_state(struct vultra_direct *d);
 VkRenderPass
 vultra_direct_controller_pass(struct vultra_direct *d);
 
+VkFramebuffer
+vultra_direct_controller_target(struct vultra_direct *d, uint32_t image);
+
 int32_t
 vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, uint32_t bytes, struct vultra_direct_controller_ray *out);
 

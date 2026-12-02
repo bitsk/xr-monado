@@ -693,6 +693,8 @@ struct render_gfx_render_pass
 {
 	bool direct_depth;
 	VkImageView density_view;
+	//! Borrowed full-rate late overlay pass, sharing the primary transient depth.
+	VkRenderPass overlay_pass;
 	struct render_resources *r;
 
 	//! The format of the image(s) we are rendering to.
@@ -787,6 +789,7 @@ struct render_gfx_target_resources
 
 	//! Framebuffer for this target, depends on given VkImageView.
 	VkFramebuffer framebuffer;
+	VkFramebuffer overlay_framebuffer;
 	VkImage depth_image;
 	VkDeviceMemory depth_memory;
 	VkImageView depth_view;
