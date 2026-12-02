@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "xrt/vultra_direct.h"
+#include "direct_origin.h"
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_system.h"
 #include "xrt/xrt_space.h"
 #include "b_system.h"
+#include "b_space_overseer.h"
 #include "server/ipc_server_interface.h"
 #include "multi/comp_multi_interface.h"
 #include "util/comp_render_helpers.h"
@@ -35,6 +37,8 @@ struct vultra_direct
 	struct comp_compositor *c;
 	VkCommandBuffer recording;
 	struct xrt_space_relation latched_head;
+	int64_t latched_ns;
+	struct xrt_pose scene_from_tracking;
 	int64_t sensor_sample_ns;
 	uint64_t tracker_packets;
 	struct ipc_server *ipc;
@@ -54,6 +58,7 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 	if ((unsigned)target > VULTRA_XCB_ATW) return VK_ERROR_INITIALIZATION_FAILED;
 	struct vultra_direct *d = calloc(1, sizeof(*d));
 	if (d == NULL) return VK_ERROR_OUT_OF_HOST_MEMORY;
+	d->scene_from_tracking = (struct xrt_pose)XRT_POSE_IDENTITY;
 	d->kms = target == VULTRA_KMS || target == VULTRA_KMS_ATW;
 	struct xrt_instance_info info = {.app_info.application_name = "Vultra-Direct"};
 	int32_t ret = xrt_instance_create(&info, &d->instance);
@@ -118,10 +123,14 @@ vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, ui
 		struct qiyu_controller_ray ray;
 		if (dev->tracking_origin != d->c->xdev->tracking_origin ||
 		    !qiyu_read_physical_ray(dev, hand, &ray)) continue;
+		math_pose_transform(&d->scene_from_tracking, &ray.aim, &ray.aim);
+		math_pose_transform(&d->scene_from_tracking, &ray.grip, &ray.grip);
+		struct xrt_vec3 direction;
+		math_quat_rotate_vec3(&d->scene_from_tracking.orientation, &ray.direction, &direction);
 		*out = (struct vultra_direct_controller_ray){
 		    .received_ns = ray.received_ns, .expires_ns = ray.expires_ns,
-		    .origin = {ray.origin.x, ray.origin.y, ray.origin.z},
-		    .direction = {ray.direction.x, ray.direction.y, ray.direction.z}, .trigger = ray.trigger,
+		    .origin = {ray.aim.position.x, ray.aim.position.y, ray.aim.position.z},
+		    .direction = {direction.x, direction.y, direction.z}, .trigger = ray.trigger,
 		    .grip = {{ray.grip.orientation.x, ray.grip.orientation.y, ray.grip.orientation.z, ray.grip.orientation.w},
 		             {ray.grip.position.x, ray.grip.position.y, ray.grip.position.z}},
 		    .aim_orientation = {ray.aim.orientation.x, ray.aim.orientation.y, ray.aim.orientation.z, ray.aim.orientation.w},
@@ -131,6 +140,44 @@ vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, ui
 	}
 #endif
 	return 0;
+}
+
+int32_t
+vultra_direct_read_home(struct vultra_direct *d, uint32_t hand, uint64_t *observed_ns, uint32_t *pressed)
+{
+	if (!d || !d->kms || hand >= 2 || !observed_ns || !pressed) return 0;
+#ifdef XRT_BUILD_DRIVER_A081
+	for (size_t i = 0; i < d->devices->static_xdev_count; ++i) {
+		struct xrt_device *dev = d->devices->static_xdevs[i];
+		if (dev->tracking_origin == d->c->xdev->tracking_origin &&
+		    qiyu_read_physical_home(dev, hand, observed_ns, pressed)) return 1;
+	}
+#endif
+	return 0;
+}
+
+int32_t
+vultra_direct_recenter(struct vultra_direct *d)
+{
+	if (!d || d->latched_ns <= 0 || os_monotonic_get_ns() - d->latched_ns >= 100000000) return 0;
+	struct xrt_pose origin;
+	if (!direct_home_origin(&d->latched_head, &d->scene_from_tracking, &origin)) return 0;
+
+	if (d->ipc) {
+		// LOCAL and LOCAL_FLOOR use the same horizontal origin as the shell.
+		// Their offsets live in the space graph root, while the head is in device tracking space.
+		struct xrt_pose root_from_tracking, local, root_origin;
+		if (xrt_space_overseer_get_tracking_origin_offset(d->spaces, d->c->xdev->tracking_origin,
+		                                                  &root_from_tracking) != XRT_SUCCESS ||
+		    xrt_space_overseer_get_reference_space_offset(d->spaces, XRT_SPACE_REFERENCE_TYPE_LOCAL, &local) != XRT_SUCCESS)
+			return 0;
+		math_pose_transform(&root_from_tracking, &origin, &root_origin);
+		root_origin.position.y = local.position.y;
+		if (b_space_overseer_set_local_home(d->spaces, &root_origin) != XRT_SUCCESS)
+			return 0;
+	}
+	math_pose_invert(&origin, &d->scene_from_tracking);
+	return 1;
 }
 
 int32_t
@@ -211,6 +258,7 @@ vultra_direct_projections(struct vultra_direct *d, const struct vultra_direct_pr
 					return XRT_ERROR_POSE_NOT_ACTIVE;
 				math_pose_transform(&d->latched_head.pose, &v->pose, &pose);
 			}
+			math_pose_transform(&d->scene_from_tracking, &pose, &pose);
 			memcpy(eye->pose.orientation, &pose.orientation, sizeof(eye->pose.orientation));
 			memcpy(eye->pose.position, &pose.position, sizeof(eye->pose.position));
 			eye->tan_fov[0] = tanf(v->fov.angle_left); eye->tan_fov[1] = tanf(v->fov.angle_right);
@@ -314,15 +362,17 @@ vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame)
 }
 
 static void
-direct_world_eyes(const struct xrt_space_relation *head, const struct xrt_pose local[2],
+direct_world_eyes(const struct vultra_direct *d, const struct xrt_space_relation *head, const struct xrt_pose local[2],
                   struct vultra_direct_pose eyes[2], uint32_t *flags)
 {
 	*flags = head->relation_flags;
 	const unsigned tracked = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
 	if ((*flags & tracked) == tracked) {
+		struct xrt_pose scene_head;
+		math_pose_transform(&d->scene_from_tracking, &head->pose, &scene_head);
 		for (unsigned i = 0; i < 2; ++i) {
 			struct xrt_pose world;
-			math_pose_transform(&head->pose, &local[i], &world);
+			math_pose_transform(&scene_head, &local[i], &world);
 			eyes[i] = (struct vultra_direct_pose){
 			    .orientation = {world.orientation.x, world.orientation.y, world.orientation.z, world.orientation.w},
 			    .position = {world.position.x, world.position.y, world.position.z},
@@ -340,7 +390,7 @@ vultra_direct_views_at(struct vultra_direct *d, int64_t at, struct vultra_direct
 	struct xrt_pose local[2];
 	xrt_result_t ret = xdev->get_recorded_stereo_views(xdev, at, &head, local);
 	if (ret != XRT_SUCCESS) return ret;
-	direct_world_eyes(&head, local, eyes, flags);
+	direct_world_eyes(d, &head, local, eyes, flags);
 	return XRT_SUCCESS;
 }
 
@@ -369,7 +419,8 @@ vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], 
 	                                            2, &head, fovs, local);
 	if (ret != XRT_SUCCESS) return ret;
 	d->latched_head = head;
-	direct_world_eyes(&head, local, eyes, flags);
+	d->latched_ns = d->sensor_sample_ns > 0 ? d->sensor_sample_ns : os_monotonic_get_ns();
+	direct_world_eyes(d, &head, local, eyes, flags);
 	return VK_SUCCESS;
 }
 

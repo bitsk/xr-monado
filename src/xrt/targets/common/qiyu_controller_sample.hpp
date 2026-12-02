@@ -101,6 +101,16 @@ inline bool tracked_pose(const Sample &sample, uint64_t now)
            now - sample.packet.sample_monotonic_ns < A081_CONTROLLER_POSE_MAX_AGE_NS;
 }
 
+inline bool home(const Sample &sample, uint64_t now, uint64_t &observed_ns, uint32_t &pressed)
+{
+    const auto buttons = inputs(sample, now);
+    if ((buttons.valid_fields & A081_CONTROLLER_CONTROLS_MODE1) != A081_CONTROLLER_CONTROLS_MODE1 ||
+        now - sample.packet.send_monotonic_ns >= A081_CONTROLLER_POSE_MAX_AGE_NS) return false;
+    observed_ns = sample.packet.send_monotonic_ns;
+    pressed = buttons.system_click;
+    return true;
+}
+
 inline xrt_pose anchored_pose(const a081_controller_pose_packet &p, const xrt_pose &anchor)
 {
     xrt_pose body = {{p.orientation_xyzw[0], p.orientation_xyzw[1], p.orientation_xyzw[2], p.orientation_xyzw[3]},

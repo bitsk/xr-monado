@@ -81,6 +81,14 @@ vultra_direct_controller_target(struct vultra_direct *d, uint32_t image);
 int32_t
 vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, uint32_t bytes, struct vultra_direct_controller_ray *out);
 
+// Fresh physical Mode 1 system button, independent of optical controller tracking.
+int32_t
+vultra_direct_read_home(struct vultra_direct *d, uint32_t hand, uint64_t *observed_ns, uint32_t *pressed);
+
+// Align the desktop's horizontal origin to the last raw head latch. Zero means retry with fresh tracking.
+int32_t
+vultra_direct_recenter(struct vultra_direct *d);
+
 // Submit one physical hand pulse through the runtime's standard Touch output.
 int32_t
 vultra_direct_haptic(struct vultra_direct *d, uint32_t hand, float amplitude, uint32_t milliseconds);
@@ -88,7 +96,7 @@ vultra_direct_haptic(struct vultra_direct *d, uint32_t hand, float amplitude, ui
 enum vultra_projection_flags {
 	VULTRA_PROJECTION_SOURCE_ALPHA = 1u,
 	VULTRA_PROJECTION_STRAIGHT_ALPHA = 2u,
-	VULTRA_PROJECTION_VIEW_SPACE = 4u, // Submission space. Returned poses are always in tracking origin.
+	VULTRA_PROJECTION_VIEW_SPACE = 4u, // Submission space. Returned poses are always in desktop space.
 };
 struct vultra_projection_eye {
 	struct vultra_direct_pose pose;

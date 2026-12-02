@@ -66,7 +66,7 @@ endforeach()
 
 # For tests that require more than just aux_util, link those other libs down here.
 if(TARGET tests_vultra_direct)
-	target_link_libraries(tests_vultra_direct PRIVATE vultra-direct Vulkan::Vulkan)
+	target_link_libraries(tests_vultra_direct PRIVATE vultra-direct Vulkan::Vulkan aux_math base)
 endif()
 
 if(XRT_BUILD_DRIVER_A081)

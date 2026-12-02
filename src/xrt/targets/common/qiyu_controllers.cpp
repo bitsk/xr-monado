@@ -226,26 +226,40 @@ qiyu_controller_pair_create(const char *path, xrt_tracking_origin *origin, xrt_d
     return XRT_SUCCESS;
 }
 
+static Hand *
+read_physical_hand(xrt_device *dev, uint32_t side, qiyu::Sample &sample)
+{
+    // Identify our authenticated relay implementation, not a claimed interaction profile.
+    if (!dev || dev->get_tracked_pose != pose) return nullptr;
+    auto &hand = *reinterpret_cast<Hand *>(dev);
+    if (hand.side != side || hand.pair->receiver.read(side, sample) != XRT_SUCCESS) return nullptr;
+    return &hand;
+}
+
+extern "C" bool
+qiyu_read_physical_home(xrt_device *dev, uint32_t side, uint64_t *observed_ns, uint32_t *pressed)
+{
+    qiyu::Sample sample;
+    return read_physical_hand(dev, side, sample) && qiyu::home(sample, os_monotonic_get_ns(), *observed_ns, *pressed);
+}
+
 extern "C" bool
 qiyu_read_physical_ray(xrt_device *dev, uint32_t side, qiyu_controller_ray *out)
 {
-    // Identify our authenticated relay implementation, not a claimed interaction profile.
-    if (!dev || dev->get_tracked_pose != pose) return false;
-    auto &hand = *reinterpret_cast<Hand *>(dev);
-    if (hand.side != side) return false;
     qiyu::Sample sample;
-    if (hand.pair->receiver.read(side, sample) != XRT_SUCCESS) return false;
+    auto *hand = read_physical_hand(dev, side, sample);
+    if (!hand) return false;
     const uint64_t now = os_monotonic_get_ns();
     if (!qiyu::tracked_pose(sample, now)) return false;
     const auto buttons = qiyu::inputs(sample, now);
     const bool controls_valid = (buttons.valid_fields & A081_CONTROLLER_CONTROLS_MODE1) == A081_CONTROLLER_CONTROLS_MODE1;
-    const auto aim = qiyu::anchored_pose(sample.packet, hand.pair->aim);
+    const auto aim = qiyu::anchored_pose(sample.packet, hand->pair->aim);
     const xrt_vec3 forward{0, 0, -1};
     xrt_vec3 direction;
     math_quat_rotate_vec3(&aim.orientation, &forward, &direction);
-    *out = {sample.received_ns, sample.packet.sample_monotonic_ns + A081_CONTROLLER_POSE_MAX_AGE_NS, aim.position, direction,
-            buttons.trigger_value, qiyu::anchored_pose(sample.packet, hand.pair->grip), aim, controls_valid,
-            buttons.face0_click, buttons.joystick_click, buttons.face1_click || (side == 0 && buttons.system_click),
+    *out = {sample.received_ns, sample.packet.sample_monotonic_ns + A081_CONTROLLER_POSE_MAX_AGE_NS, direction,
+            buttons.trigger_value, qiyu::anchored_pose(sample.packet, hand->pair->grip), aim, controls_valid,
+            buttons.face0_click, buttons.joystick_click, buttons.face1_click,
             (buttons.valid_fields & A081_CONTROLLER_CONTROLS_JOYSTICK) != 0,
             buttons.grip_value, {buttons.joystick_x, buttons.joystick_y}};
     return true;

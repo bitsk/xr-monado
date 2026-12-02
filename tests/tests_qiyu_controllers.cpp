@@ -2,6 +2,43 @@
 #include "catch_amalgamated.hpp"
 #include "qiyu_controller_receiver.hpp"
 
+TEST_CASE("Home is physical Mode-1 button 0x40 on either hand regardless of optical tracking")
+{
+    constexpr uint64_t now = 1000000000;
+    qiyu::Sample hands[2]{};
+    uint64_t session = 0, observed_ns = 0;
+    uint32_t pressed = 0;
+    a081_controller_pose_packet p{};
+    p.magic = A081_CONTROLLER_POSE_MAGIC;
+    p.version = A081_CONTROLLER_POSE_VERSION;
+    p.bytes = sizeof(p);
+    p.session_id = 1;
+    p.flags = A081_CONTROLLER_CONNECTED | A081_CONTROLLER_CONTROLS_VALID;
+    p.send_monotonic_ns = now - 1000000;
+    for (p.hand = 0; p.hand < 2; ++p.hand) {
+        p.sequence = 1;
+        p.controls = (A081_CONTROLLER_CONTROLS_MODE1 << 24) | 0x40;
+        REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
+        const auto &hand = hands[p.hand];
+        REQUIRE(qiyu::home(hand, now, observed_ns, pressed));
+        CHECK(pressed == 1);
+        CHECK(observed_ns == p.send_monotonic_ns);
+        CHECK_FALSE(qiyu::tracked_pose(hand, now));
+        CHECK_FALSE(qiyu::inputs(hand, now).face1_click);
+        CHECK_FALSE(qiyu::home(hand, observed_ns + A081_CONTROLLER_POSE_MAX_AGE_NS, observed_ns, pressed));
+        ++p.sequence;
+        p.controls = (A081_CONTROLLER_CONTROLS_MODE1 << 24) | 0x20;
+        REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
+        REQUIRE(qiyu::home(hand, now, observed_ns, pressed));
+        CHECK(pressed == 0);
+        CHECK(qiyu::inputs(hand, now).face1_click);
+        ++p.sequence;
+        p.controls = 0;
+        REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
+        CHECK_FALSE(qiyu::home(hand, now, observed_ns, pressed));
+    }
+}
+
 TEST_CASE("Qiyu accepts separate hand sequences and ages Nordic controls independently of SDK tracking")
 {
 	const uint64_t now = 1000000000;
