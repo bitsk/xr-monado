@@ -71,6 +71,9 @@ comp_direct_controller_pass(struct comp_renderer *r);
 VkResult
 comp_direct_overwrite_target(struct comp_renderer *r, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb);
 
+uint32_t
+comp_direct_ffr_state(struct comp_renderer *r);
+
 void
 comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu);
 

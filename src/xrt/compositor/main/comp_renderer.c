@@ -15,6 +15,7 @@
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_frame.h"
 #include "xrt/vultra_direct.h"
+#include "comp_direct_density.h"
 #include "util/u_wait.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_results.h"
@@ -186,6 +187,7 @@ struct comp_renderer
 	struct render_gfx_render_pass target_render_pass;
 	struct render_gfx_render_pass overwrite_pass;
 	struct render_gfx_render_pass controller_pass;
+	struct comp_direct_density density;
 	struct render_gfx_target_resources *overwrite_targets;
 
 	/*!
@@ -595,16 +597,26 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		if (r->c->direct_scene) {
 			r->target_render_pass.r = &r->c->nr;
 			r->target_render_pass.direct_depth = true;
-			VkResult ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_CLEAR,
-			                                             r->c->target->final_layout, true, &r->target_render_pass.render_pass);
+			struct xrt_hmd_parts *hmd = r->c->xdev->hmd;
+			if (hmd->distortion.mesh.stride != 8 * sizeof(float) || hmd->distortion.mesh.uv_channels_count != 3 ||
+			    !hmd->distortion.mesh.vertices || !hmd->distortion.mesh.indices)
+				return VK_ERROR_FORMAT_NOT_SUPPORTED;
+			struct vultra_direct_gpu geometry;
+			comp_direct_gpu(r, &geometry);
+			VkResult ret = comp_direct_density_init(&r->density, &r->c->nr, &geometry, r->c->direct_ffr);
+			VK_CHK_AND_RET(ret, "direct fixed foveation map");
+			bool density = r->density.view != VK_NULL_HANDLE;
+			r->target_render_pass.density_view = r->overwrite_pass.density_view = r->density.view;
+			ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_CLEAR,
+			                                             r->c->target->final_layout, true, density, &r->target_render_pass.render_pass);
 			VK_CHK_AND_RET(ret, "direct panel render pass");
 			r->overwrite_pass.r = &r->c->nr;
 			ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-			                                    r->c->target->final_layout, false, &r->overwrite_pass.render_pass);
+			                                    r->c->target->final_layout, false, density, &r->overwrite_pass.render_pass);
 			VK_CHK_AND_RET(ret, "direct panel overwrite pass");
 			r->controller_pass.r = &r->c->nr;
 			ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_LOAD,
-			                                    r->c->target->final_layout, true, &r->controller_pass.render_pass);
+			                                    r->c->target->final_layout, true, density, &r->controller_pass.render_pass);
 			VK_CHK_AND_RET(ret, "direct late controller overlay");
 			r->overwrite_targets = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
 			if (!r->overwrite_targets) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -677,6 +689,7 @@ renderer_close_renderings_and_fences(struct comp_renderer *r)
 			render_gfx_render_pass_fini(&r->target_render_pass);
 		}
 
+		comp_direct_density_fini(&r->density, vk);
 		free(r->rtr_array);
 		r->rtr_array = NULL;
 	}
@@ -1415,6 +1428,12 @@ comp_direct_overwrite_target(struct comp_renderer *r, uint32_t image, VkRenderPa
 	*pass = r->overwrite_pass.render_pass;
 	*fb = r->overwrite_targets[image].framebuffer;
 	return VK_SUCCESS;
+}
+
+uint32_t
+comp_direct_ffr_state(struct comp_renderer *r)
+{
+	return (r->density.available ? 1u : 0u) | (r->density.view ? 2u : 0u);
 }
 
 void

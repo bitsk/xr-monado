@@ -750,6 +750,11 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    optional_device_extensions,              //
 	    ARRAY_SIZE(optional_device_extensions)); //
 
+	if (c->direct_scene) {
+		const char *density[] = {VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME};
+		u_extension_list_builder_append_array(optional_device_ext_builder, density, ARRAY_SIZE(density));
+	}
+
 	// Add per target optional device extensions.
 	u_extension_list_builder_append_array(                   //
 	    optional_device_ext_builder,                         //
@@ -1194,7 +1199,7 @@ comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_composit
 }
 
 struct comp_compositor *
-comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw)
+comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw, bool ffr)
 {
 	const struct comp_target_factory *factory = NULL;
 	for (size_t i = 0; i < ARRAY_SIZE(ctfs); i++) {
@@ -1210,6 +1215,7 @@ comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDeb
 	struct comp_compositor *c = U_TYPED_CALLOC(struct comp_compositor);
 	if (c == NULL) return NULL;
 	c->direct_scene = true;
+	c->direct_ffr = ffr;
 	c->direct_atw = atw;
 	c->validation = validation;
 	c->xdev = xdev;

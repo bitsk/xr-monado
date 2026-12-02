@@ -190,6 +190,7 @@ struct vk_bundle
 
 		bool sampler_anisotropy;
 		bool dual_src_blend;
+		bool direct_density_map;
 
 		//! Were timeline semaphore requested, available, and enabled?
 		bool timeline_semaphore;

@@ -10,7 +10,7 @@ extern "C" {
 
 struct vultra_direct;
 
-enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1, VULTRA_KMS_ATW = 2, VULTRA_XCB_ATW = 3 };
+enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1, VULTRA_KMS_ATW = 2, VULTRA_XCB_ATW = 3, VULTRA_DISABLE_FFR = 4 };
 
 struct vultra_direct_eye
 {
@@ -66,6 +66,10 @@ struct vultra_direct_controller_ray
 	float squeeze, stick[2];
 	uint32_t secondary, thumb_click, back, stick_valid;
 };
+
+// Bit 0: supported on the native scanout format. Bit 1: density map attached.
+uint32_t
+vultra_direct_ffr_state(struct vultra_direct *d);
 
 // Returns one for a fresh physical sample. XCB and unsupported devices always return zero.
 VkRenderPass

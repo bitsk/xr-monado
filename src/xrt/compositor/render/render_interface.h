@@ -692,6 +692,7 @@ struct render_viewport_data
 struct render_gfx_render_pass
 {
 	bool direct_depth;
+	VkImageView density_view;
 	struct render_resources *r;
 
 	//! The format of the image(s) we are rendering to.
@@ -741,7 +742,7 @@ struct render_gfx_render_pass
  */
 VkResult
 render_gfx_create_render_pass(struct vk_bundle *vk, VkFormat format, VkAttachmentLoadOp load_op,
-                              VkImageLayout final_layout, bool direct_depth, VkRenderPass *out);
+                              VkImageLayout final_layout, bool direct_depth, bool density, VkRenderPass *out);
 
 bool
 render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,

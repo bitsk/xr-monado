@@ -45,11 +45,12 @@ render_gfx_create_render_pass(struct vk_bundle *vk,
                             VkAttachmentLoadOp load_op,
                             VkImageLayout final_layout,
                             bool direct_depth,
+                            bool density,
                             VkRenderPass *out_render_pass)
 {
 	VkResult ret;
 
-	VkAttachmentDescription attachments[2] = {
+	VkAttachmentDescription attachments[3] = {
 	    {
 	        .format = format,
 	        .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -109,9 +110,24 @@ render_gfx_create_render_pass(struct vk_bundle *vk,
 		acquire.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 		acquire.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 	}
+	uint32_t count = direct_depth ? 2u : 1u;
+	VkRenderPassFragmentDensityMapCreateInfoEXT map = {
+	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT,
+	    .fragmentDensityMapAttachment = {count, VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT},
+	};
+	if (density) {
+		attachments[count++] = (VkAttachmentDescription){
+		    .format = VK_FORMAT_R8G8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+		    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		    .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		    .initialLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT,
+		    .finalLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT,
+		};
+	}
 	VkRenderPassCreateInfo render_pass_info = {
 	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-	    .attachmentCount = direct_depth ? 2u : 1u,
+	    .pNext = density ? &map : NULL,
+	    .attachmentCount = count,
 	    .pAttachments = attachments,
 	    .subpassCount = ARRAY_SIZE(subpasses),
 	    .pSubpasses = subpasses,
@@ -136,6 +152,7 @@ XRT_CHECK_RESULT static VkResult
 create_framebuffer(struct vk_bundle *vk,
                    VkImageView image_view,
                    VkImageView depth_view,
+                   VkImageView density_view,
                    VkRenderPass render_pass,
                    uint32_t width,
                    uint32_t height,
@@ -143,12 +160,15 @@ create_framebuffer(struct vk_bundle *vk,
 {
 	VkResult ret;
 
-	VkImageView attachments[2] = {image_view, depth_view};
+	VkImageView attachments[3] = {image_view};
+	uint32_t count = 1;
+	if (depth_view) attachments[count++] = depth_view;
+	if (density_view) attachments[count++] = density_view;
 
 	VkFramebufferCreateInfo frame_buffer_info = {
 	    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
 	    .renderPass = render_pass,
-	    .attachmentCount = depth_view ? 2u : 1u,
+	    .attachmentCount = count,
 	    .pAttachments = attachments,
 	    .width = width,
 	    .height = height,
@@ -747,6 +767,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    load_op,                       //
 	    final_layout,                  //
 	    false,                         // direct_depth
+	    false,                         // density
 	    &rgrp->render_pass);           // out_render_pass
 	VK_CHK_WITH_GOTO(ret, "create_implicit_render_pass", fail);
 	VK_NAME_RENDER_PASS(vk, rgrp->render_pass, "render_gfx_render_pass render pass");
@@ -965,6 +986,7 @@ render_gfx_target_resources_init(struct render_gfx_target_resources *rtr,
 	    vk,                   //
 	    target,               // image_view
 	    rtr->depth_view,      // optional direct depth
+	    rgrp->density_view,   // optional static density map
 	    rgrp->render_pass,    //
 	    extent.width,         //
 	    extent.height,        //

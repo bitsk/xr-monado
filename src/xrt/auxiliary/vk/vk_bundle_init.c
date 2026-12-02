@@ -1038,6 +1038,18 @@ vk_create_device(struct vk_bundle *vk,
 	};
 #endif
 
+	// Only Direct requests EXT_fragment_density_map. WSI scanout is an
+	// ordinary, non-subsampled image and must be legal as a density target.
+	VkPhysicalDeviceFragmentDensityMapFeaturesEXT density = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT,
+	};
+	if (u_extension_list_contains(device_ext_list, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME)) {
+		VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &density};
+		vk->vkGetPhysicalDeviceFeatures2(vk->physical_device, &query);
+		vk->features.direct_density_map = density.fragmentDensityMap && density.fragmentDensityMapNonSubsampledImages;
+		density.fragmentDensityMapDynamic = VK_FALSE;
+	}
+
 	VkPhysicalDeviceFeatures enabled_features = {
 	    .samplerAnisotropy = device_features.sampler_anisotropy,
 	    .dualSrcBlend = device_features.dual_src_blend,
@@ -1053,6 +1065,10 @@ vk_create_device(struct vk_bundle *vk,
 	    .ppEnabledExtensionNames = u_extension_list_get_data(device_ext_list),
 	    .pEnabledFeatures = &enabled_features,
 	};
+
+	if (vk->features.direct_density_map) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&density);
+	}
 
 #ifdef VK_EXT_robustness2
 	if (vk->has_EXT_robustness2) {
