@@ -11,6 +11,11 @@
 #include "main/comp_compositor.h"
 #include "main/comp_window.h"
 #include "xrt/xrt_config_have.h"
+#include "xrt/xrt_config_drivers.h"
+#include "os/os_time.h"
+#ifdef XRT_BUILD_DRIVER_A081
+#include "../common/qiyu_controller_ray.h"
+#endif
 #include "math/m_api.h"
 
 #include <stdlib.h>
@@ -18,6 +23,7 @@
 
 struct vultra_direct
 {
+	bool kms;
 	struct xrt_instance *instance;
 	struct xrt_system *system;
 	struct xrt_system_devices *devices;
@@ -40,6 +46,7 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 	if (target != VULTRA_KMS && target != VULTRA_XCB) return VK_ERROR_INITIALIZATION_FAILED;
 	struct vultra_direct *d = calloc(1, sizeof(*d));
 	if (d == NULL) return VK_ERROR_OUT_OF_HOST_MEMORY;
+	d->kms = target == VULTRA_KMS;
 	struct xrt_instance_info info = {.app_info.application_name = "Vultra-Direct"};
 	int32_t ret = xrt_instance_create(&info, &d->instance);
 	if (ret != XRT_SUCCESS) goto fail;
@@ -73,6 +80,27 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 fail:
 	vultra_direct_close(d);
 	return ret;
+}
+
+int32_t
+vultra_direct_read_controller(struct vultra_direct *d, uint32_t hand, struct vultra_direct_controller_ray *out)
+{
+	if (!d || !d->kms || hand >= 2 || !out) return 0;
+#ifdef XRT_BUILD_DRIVER_A081
+	const uint64_t now = os_monotonic_get_ns();
+	for (size_t i = 0; i < d->devices->static_xdev_count; ++i) {
+		struct xrt_device *dev = d->devices->static_xdevs[i];
+		struct qiyu_controller_ray ray;
+		if (dev->tracking_origin != d->c->xdev->tracking_origin ||
+		    !qiyu_read_physical_ray(dev, hand, now, &ray)) continue;
+		*out = (struct vultra_direct_controller_ray){
+		    .received_ns = ray.received_ns, .expires_ns = ray.expires_ns,
+		    .origin = {ray.origin.x, ray.origin.y, ray.origin.z},
+		    .direction = {ray.direction.x, ray.direction.y, ray.direction.z}, .trigger = ray.trigger};
+		return 1;
+	}
+#endif
+	return 0;
 }
 
 int32_t

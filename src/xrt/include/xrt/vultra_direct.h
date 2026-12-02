@@ -55,6 +55,17 @@ struct vultra_direct_pose
 	float position[3];
 };
 
+// One measured aim and trigger from the same authenticated controller packet.
+struct vultra_direct_controller_ray
+{
+	uint64_t received_ns, expires_ns;
+	float origin[3], direction[3], trigger;
+};
+
+// Returns one for a fresh physical sample. XCB and unsupported devices always return zero.
+int32_t
+vultra_direct_read_controller(struct vultra_direct *d, uint32_t hand, struct vultra_direct_controller_ray *out);
+
 enum vultra_projection_flags {
 	VULTRA_PROJECTION_SOURCE_ALPHA = 1u,
 	VULTRA_PROJECTION_STRAIGHT_ALPHA = 2u,

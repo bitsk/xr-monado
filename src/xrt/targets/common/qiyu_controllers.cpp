@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "xrt/xrt_device.h"
+#include "qiyu_controller_ray.h"
 #include "math/m_api.h"
 #include "os/os_time.h"
 #include "util/u_file.h"
@@ -201,4 +202,24 @@ qiyu_controller_pair_create(const char *path, xrt_tracking_origin *origin, xrt_d
     *left = &pair->controllers[0].base;
     *right = &pair->controllers[1].base;
     return XRT_SUCCESS;
+}
+
+extern "C" bool
+qiyu_read_physical_ray(xrt_device *dev, uint32_t side, uint64_t now, qiyu_controller_ray *out)
+{
+    // Identify our authenticated relay implementation, not a claimed interaction profile.
+    if (!dev || dev->get_tracked_pose != pose) return false;
+    auto &hand = *reinterpret_cast<Hand *>(dev);
+    if (hand.side != side) return false;
+    qiyu::Sample sample;
+    if (hand.pair->receiver.read(side, sample) != XRT_SUCCESS || !qiyu::tracked_pose(sample, now)) return false;
+    const auto buttons = qiyu::inputs(sample, now);
+    if ((buttons.valid_fields & A081_CONTROLLER_CONTROLS_MODE1) != A081_CONTROLLER_CONTROLS_MODE1) return false;
+    const auto aim = qiyu::anchored_pose(sample.packet, hand.pair->aim);
+    const xrt_vec3 forward{0, 0, -1};
+    xrt_vec3 direction;
+    math_quat_rotate_vec3(&aim.orientation, &forward, &direction);
+    *out = {sample.received_ns, sample.received_ns + A081_CONTROLLER_POSE_MAX_AGE_NS, aim.position, direction,
+            buttons.trigger_value};
+    return true;
 }
