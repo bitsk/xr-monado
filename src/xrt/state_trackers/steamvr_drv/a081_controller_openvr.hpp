@@ -2,7 +2,7 @@
 #pragma once
 #include "qiyu_hmd_profile.h"
 #include "qiyu_controller_sample.hpp"
-#include <xr/device/a081_controller_haptics.h>
+#include <xr/device/a081_haptic_client.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -210,17 +210,8 @@ public:
             event.fDurationSeconds * 1000.f, float(A081_HAPTIC_MIN_MS), float(A081_HAPTIC_MAX_MS)))) : 0;
         // Ignore redundant idle requests; SaberV occasionally submits zero amplitude.
         if (!strength && now >= haptic_until[hand]) return true;
-        if (haptic_fd < 0) {
-            struct stat info{};
-            if (lstat(haptic_address.sun_path, &info) || !S_ISSOCK(info.st_mode) || info.st_uid != 0 ||
-                (info.st_mode & 0007)) return true;
-            haptic_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-            if (haptic_fd < 0) return true;
-        }
-        const a081_haptic_request request{now, A081_HAPTIC_MAGIC, uint16_t(duration),
-                                          uint8_t(hand), uint8_t(strength)};
-        if (sendto(haptic_fd, &request, sizeof(request), MSG_DONTWAIT | MSG_NOSIGNAL,
-                   reinterpret_cast<const sockaddr *>(&haptic_address), sizeof(haptic_address)) == sizeof(request)) {
+        if (xr_device::haptic_pulse(haptic_address.sun_path, unsigned(hand), event.fAmplitude,
+                                   int64_t(duration) * 1000000)) {
             haptic_until[hand] = strength ? now + uint64_t(duration) * 1000000 : 0;
             ovrd_log("A081_HAPTIC_REQUEST hand=%s strength=%u duration_ms=%u\n",
                      hand ? "right" : "left", strength, duration);
@@ -233,8 +224,6 @@ public:
         close_source();
         left.Deactivate(); right.Deactivate();
         path[0] = '\0'; retry_ns = 0;
-        if (haptic_fd >= 0) close(haptic_fd);
-        haptic_fd = -1;
         haptic_address = {};
         haptic_until[0] = haptic_until[1] = 0;
     }
@@ -316,7 +305,7 @@ private:
     std::mutex mutex;
     Sample samples[2]{};
     uint64_t session = 0, retry_ns = 0;
-    int fd = -1, haptic_fd = -1;
+    int fd = -1;
     sockaddr_un haptic_address{};
     uint64_t haptic_until[2]{};
     bool enabled = false;

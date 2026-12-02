@@ -78,6 +78,10 @@ vultra_direct_controller_pass(struct vultra_direct *d);
 int32_t
 vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, uint32_t bytes, struct vultra_direct_controller_ray *out);
 
+// Submit one physical hand pulse through the runtime's standard Touch output.
+int32_t
+vultra_direct_haptic(struct vultra_direct *d, uint32_t hand, float amplitude, uint32_t milliseconds);
+
 enum vultra_projection_flags {
 	VULTRA_PROJECTION_SOURCE_ALPHA = 1u,
 	VULTRA_PROJECTION_STRAIGHT_ALPHA = 2u,

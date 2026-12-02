@@ -128,6 +128,24 @@ vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, ui
 }
 
 int32_t
+vultra_direct_haptic(struct vultra_direct *d, uint32_t hand, float amplitude, uint32_t milliseconds)
+{
+    if (!d || !d->kms || hand > 1 || milliseconds > 1000) return 0;
+    const enum xrt_device_type type = hand ? XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER : XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER;
+    for (size_t i = 0; i < d->devices->static_xdev_count; ++i) {
+        struct xrt_device *dev = d->devices->static_xdevs[i];
+        if (dev->tracking_origin != d->c->xdev->tracking_origin || dev->device_type != type || !dev->set_output) continue;
+        for (size_t j = 0; j < dev->output_count; ++j) {
+            if (dev->outputs[j].name != XRT_OUTPUT_NAME_TOUCH_HAPTIC) continue;
+            const struct xrt_output_value value = {.type = XRT_OUTPUT_VALUE_TYPE_VIBRATION,
+                .vibration = {.amplitude = amplitude, .duration_ns = (int64_t)milliseconds * 1000000}};
+            return dev->set_output(dev, XRT_OUTPUT_NAME_TOUCH_HAPTIC, &value) == XRT_SUCCESS;
+        }
+    }
+    return 0;
+}
+
+int32_t
 vultra_direct_xcb_window(struct vultra_direct *d, uint32_t *out)
 {
 #ifdef VK_USE_PLATFORM_XCB_KHR

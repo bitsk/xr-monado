@@ -9,6 +9,7 @@
 #include "qiyu_controller_receiver.hpp"
 #include "qiyu_hmd_profile.h"
 #include <atomic>
+#include <xr/device/a081_haptic_client.hpp>
 #include <cstring>
 #include <new>
 #include <string>
@@ -24,6 +25,7 @@ struct Pair;
 struct Hand {
     xrt_device base{};
     xrt_input inputs[COUNT]{};
+    xrt_output motor{XRT_OUTPUT_NAME_TOUCH_HAPTIC};
     Pair *pair;
     unsigned side;
 };
@@ -33,6 +35,7 @@ struct Pair {
     qiyu::ControllerReceiver receiver;
     xrt_pose grip{}, aim{};
     Hand controllers[2]{};
+    std::string haptic_endpoint;
 
 };
 
@@ -125,6 +128,16 @@ xrt_result_t pose(struct xrt_device *xdev, xrt_input_name name, int64_t at, xrt_
     return XRT_SUCCESS;
 }
 
+xrt_result_t output(xrt_device *dev, xrt_output_name name, const xrt_output_value *value)
+{
+    auto &h = *reinterpret_cast<Hand *>(dev);
+    if (name != XRT_OUTPUT_NAME_TOUCH_HAPTIC || !value || h.pair->haptic_endpoint.empty() ||
+        value->type != XRT_OUTPUT_VALUE_TYPE_VIBRATION) return XRT_ERROR_OUTPUT_UNSUPPORTED;
+    const auto &v = value->vibration;
+    return xr_device::haptic_pulse(h.pair->haptic_endpoint, h.side, v.amplitude, v.duration_ns)
+               ? XRT_SUCCESS : XRT_ERROR_IPC_FAILURE;
+}
+
 void destroy(struct xrt_device *xdev)
 {
     auto *pair = reinterpret_cast<Hand *>(xdev)->pair;
@@ -149,6 +162,11 @@ void configure(Hand &h, Pair *pair, unsigned side, xrt_tracking_origin *origin, 
     dev.supported.position_tracking = true;
     snprintf(dev.str, sizeof(dev.str), "%s %s controller", profile.model, side ? "right" : "left");
     snprintf(dev.serial, sizeof(dev.serial), "%s-%c", profile.device, side ? 'R' : 'L');
+    if (!pair->haptic_endpoint.empty()) {
+        dev.set_output = output;
+        dev.output_count = 1;
+        dev.outputs = &h.motor;
+    }
     dev.update_inputs = update;
     dev.get_tracked_pose = pose;
     dev.destroy = destroy;
@@ -196,6 +214,10 @@ qiyu_controller_pair_create(const char *path, xrt_tracking_origin *origin, xrt_d
     if (!pair->receiver.start(fd)) {
         delete pair;
         return XRT_ERROR_IPC_FAILURE;
+    }
+    if (!strcmp(profile->device, "a081")) {
+        const std::string relay(path);
+        pair->haptic_endpoint = relay.substr(0, relay.rfind('/') + 1) + "haptic.sock";
     }
     configure(pair->controllers[0], pair, 0, origin, *profile);
     configure(pair->controllers[1], pair, 1, origin, *profile);
