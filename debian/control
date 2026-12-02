@@ -31,7 +31,7 @@ Description: XROS OpenXR runtime camera environment blending
 
 Package: xr-monado-native-runtime
 Architecture: arm64
-Depends: xr-monado-native-service (= ${binary:Version}), ${misc:Depends}, ${shlibs:Depends}
+Depends: xr-monado-direct (= ${binary:Version}) | xr-monado-native-service (= ${binary:Version}), ${misc:Depends}, ${shlibs:Depends}
 Description: Device-scoped native OpenXR runtime
  Provides Monado's OpenXR runtime manifest and IPC client library. The session
  owner selects this runtime for its clients using XR_RUNTIME_JSON.
