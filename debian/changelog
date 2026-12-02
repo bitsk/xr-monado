@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr32~lumen7) unstable; urgency=medium
+
+  * Read the freshness clock after sampling the authenticated controller receiver.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 22:52:29 +0800
+
 monado-xr (25.0.0+xr32~lumen6) unstable; urgency=medium
 
   * Forward physical controller buttons, grip and thumbsticks to Direct sessions.

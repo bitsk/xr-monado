@@ -205,14 +205,16 @@ qiyu_controller_pair_create(const char *path, xrt_tracking_origin *origin, xrt_d
 }
 
 extern "C" bool
-qiyu_read_physical_ray(xrt_device *dev, uint32_t side, uint64_t now, qiyu_controller_ray *out)
+qiyu_read_physical_ray(xrt_device *dev, uint32_t side, qiyu_controller_ray *out)
 {
     // Identify our authenticated relay implementation, not a claimed interaction profile.
     if (!dev || dev->get_tracked_pose != pose) return false;
     auto &hand = *reinterpret_cast<Hand *>(dev);
     if (hand.side != side) return false;
     qiyu::Sample sample;
-    if (hand.pair->receiver.read(side, sample) != XRT_SUCCESS || !qiyu::tracked_pose(sample, now)) return false;
+    if (hand.pair->receiver.read(side, sample) != XRT_SUCCESS) return false;
+    const uint64_t now = os_monotonic_get_ns();
+    if (!qiyu::tracked_pose(sample, now)) return false;
     const auto buttons = qiyu::inputs(sample, now);
     const bool controls_valid = (buttons.valid_fields & A081_CONTROLLER_CONTROLS_MODE1) == A081_CONTROLLER_CONTROLS_MODE1;
     const auto aim = qiyu::anchored_pose(sample.packet, hand.pair->aim);

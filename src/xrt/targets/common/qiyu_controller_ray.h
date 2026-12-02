@@ -14,7 +14,7 @@ struct qiyu_controller_ray {
 	float squeeze, stick[2];
 };
 bool
-qiyu_read_physical_ray(struct xrt_device *dev, uint32_t side, uint64_t now, struct qiyu_controller_ray *out);
+qiyu_read_physical_ray(struct xrt_device *dev, uint32_t side, struct qiyu_controller_ray *out);
 #ifdef __cplusplus
 }
 #endif

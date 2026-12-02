@@ -99,12 +99,11 @@ vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, ui
 {
 	if (!d || !d->kms || hand >= 2 || bytes != sizeof(*out) || !out) return 0;
 #ifdef XRT_BUILD_DRIVER_A081
-	const uint64_t now = os_monotonic_get_ns();
 	for (size_t i = 0; i < d->devices->static_xdev_count; ++i) {
 		struct xrt_device *dev = d->devices->static_xdevs[i];
 		struct qiyu_controller_ray ray;
 		if (dev->tracking_origin != d->c->xdev->tracking_origin ||
-		    !qiyu_read_physical_ray(dev, hand, now, &ray)) continue;
+		    !qiyu_read_physical_ray(dev, hand, &ray)) continue;
 		*out = (struct vultra_direct_controller_ray){
 		    .received_ns = ray.received_ns, .expires_ns = ray.expires_ns,
 		    .origin = {ray.origin.x, ray.origin.y, ray.origin.z},
