@@ -65,6 +65,9 @@ comp_renderer_draw(struct comp_renderer *r);
 VkResult
 comp_direct_scanout(struct comp_renderer *r, struct vultra_direct_scanout *out);
 
+VkRenderPass
+comp_direct_controller_pass(struct comp_renderer *r);
+
 VkResult
 comp_direct_overwrite_target(struct comp_renderer *r, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb);
 

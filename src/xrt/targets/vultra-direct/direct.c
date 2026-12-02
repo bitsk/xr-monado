@@ -88,8 +88,14 @@ fail:
 	return ret;
 }
 
+VkRenderPass
+vultra_direct_controller_pass(struct vultra_direct *d)
+{
+	return comp_direct_controller_pass(d->c->r);
+}
+
 int32_t
-vultra_direct_read_controller(struct vultra_direct *d, uint32_t hand, struct vultra_direct_controller_ray *out)
+vultra_direct_read_controller_state(struct vultra_direct *d, uint32_t hand, struct vultra_direct_controller_ray *out)
 {
 	if (!d || !d->kms || hand >= 2 || !out) return 0;
 #ifdef XRT_BUILD_DRIVER_A081
@@ -102,7 +108,11 @@ vultra_direct_read_controller(struct vultra_direct *d, uint32_t hand, struct vul
 		*out = (struct vultra_direct_controller_ray){
 		    .received_ns = ray.received_ns, .expires_ns = ray.expires_ns,
 		    .origin = {ray.origin.x, ray.origin.y, ray.origin.z},
-		    .direction = {ray.direction.x, ray.direction.y, ray.direction.z}, .trigger = ray.trigger};
+		    .direction = {ray.direction.x, ray.direction.y, ray.direction.z}, .trigger = ray.trigger,
+		    .grip = {{ray.grip.orientation.x, ray.grip.orientation.y, ray.grip.orientation.z, ray.grip.orientation.w},
+		             {ray.grip.position.x, ray.grip.position.y, ray.grip.position.z}},
+		    .aim_orientation = {ray.aim.orientation.x, ray.aim.orientation.y, ray.aim.orientation.z, ray.aim.orientation.w},
+		    .controls_valid = ray.controls_valid};
 		return 1;
 	}
 #endif

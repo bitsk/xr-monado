@@ -185,6 +185,7 @@ struct comp_renderer
 	 */
 	struct render_gfx_render_pass target_render_pass;
 	struct render_gfx_render_pass overwrite_pass;
+	struct render_gfx_render_pass controller_pass;
 	struct render_gfx_target_resources *overwrite_targets;
 
 	/*!
@@ -601,6 +602,10 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 			ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			                                    r->c->target->final_layout, false, &r->overwrite_pass.render_pass);
 			VK_CHK_AND_RET(ret, "direct panel overwrite pass");
+			r->controller_pass.r = &r->c->nr;
+			ret = render_gfx_create_render_pass(vk, r->c->target->format, VK_ATTACHMENT_LOAD_OP_LOAD,
+			                                    r->c->target->final_layout, true, &r->controller_pass.render_pass);
+			VK_CHK_AND_RET(ret, "direct late controller overlay");
 			r->overwrite_targets = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
 			if (!r->overwrite_targets) return VK_ERROR_OUT_OF_HOST_MEMORY;
 		} else if (!render_gfx_render_pass_init(&r->target_render_pass, &r->c->nr, r->c->target->format,
@@ -664,6 +669,7 @@ renderer_close_renderings_and_fences(struct comp_renderer *r)
 			free(r->overwrite_targets);
 			r->overwrite_targets = NULL;
 		}
+		if (r->controller_pass.render_pass) render_gfx_render_pass_fini(&r->controller_pass);
 		if (r->overwrite_pass.render_pass) render_gfx_render_pass_fini(&r->overwrite_pass);
 
 		// Close the render pass used for rendering to the target.
@@ -1394,6 +1400,12 @@ comp_direct_scanout(struct comp_renderer *r, struct vultra_direct_scanout *out)
 	    .has_vblank_counter = ct->has_vblank_counter,
 	};
 	return VK_SUCCESS;
+}
+
+VkRenderPass
+comp_direct_controller_pass(struct comp_renderer *r)
+{
+	return r->controller_pass.render_pass;
 }
 
 VkResult

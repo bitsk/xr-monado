@@ -214,12 +214,12 @@ qiyu_read_physical_ray(xrt_device *dev, uint32_t side, uint64_t now, qiyu_contro
     qiyu::Sample sample;
     if (hand.pair->receiver.read(side, sample) != XRT_SUCCESS || !qiyu::tracked_pose(sample, now)) return false;
     const auto buttons = qiyu::inputs(sample, now);
-    if ((buttons.valid_fields & A081_CONTROLLER_CONTROLS_MODE1) != A081_CONTROLLER_CONTROLS_MODE1) return false;
+    const bool controls_valid = (buttons.valid_fields & A081_CONTROLLER_CONTROLS_MODE1) == A081_CONTROLLER_CONTROLS_MODE1;
     const auto aim = qiyu::anchored_pose(sample.packet, hand.pair->aim);
     const xrt_vec3 forward{0, 0, -1};
     xrt_vec3 direction;
     math_quat_rotate_vec3(&aim.orientation, &forward, &direction);
-    *out = {sample.received_ns, sample.received_ns + A081_CONTROLLER_POSE_MAX_AGE_NS, aim.position, direction,
-            buttons.trigger_value};
+    *out = {sample.received_ns, sample.packet.sample_monotonic_ns + A081_CONTROLLER_POSE_MAX_AGE_NS, aim.position, direction,
+            buttons.trigger_value, qiyu::anchored_pose(sample.packet, hand.pair->grip), aim, controls_valid};
     return true;
 }
