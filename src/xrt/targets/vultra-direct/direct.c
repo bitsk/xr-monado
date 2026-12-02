@@ -13,6 +13,7 @@
 #include "xrt/xrt_config_have.h"
 #include "xrt/xrt_config_drivers.h"
 #include "os/os_time.h"
+#include "vk/vk_cmd_pool.h"
 #ifdef XRT_BUILD_DRIVER_A081
 #include "../common/qiyu_controller_ray.h"
 #include "../common/a081_atw.h"
@@ -338,7 +339,20 @@ vultra_direct_present(struct vultra_direct *d, uint32_t acquire_count, const VkS
 int32_t
 vultra_direct_drain(struct vultra_direct *d)
 {
-	return comp_direct_frame_drain(d->c->r);
+	int32_t ret = comp_direct_frame_drain(d->c->r);
+	if (ret != VK_SUCCESS || d->frame_images.count == 0) return ret;
+	// A stop may arrive in the middle of a segmented scene. Transfer back
+	// the leases that were deliberately retained across scanout submissions.
+	struct vk_bundle *vk = &d->c->base.vk;
+	struct vk_cmd_pool *pool = &d->c->base.cscs.pool;
+	ret = vk_cmd_pool_create_and_begin_cmd_buffer(vk, pool, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	                                               &d->recording);
+	if (ret != VK_SUCCESS) return ret;
+	transfer_projection_images(d, false);
+	ret = vk_cmd_pool_end_submit_wait_and_free_cmd_buffer(vk, pool, d->recording);
+	d->recording = VK_NULL_HANDLE;
+	if (ret != VK_SUCCESS) return ret;
+	return comp_layer_image_refs_release(&d->frame_images);
 }
 
 void

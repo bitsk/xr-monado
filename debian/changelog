@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr32~lumen2) unstable; urgency=medium
+
+  * Expose retired scanout, physical timing and retained inputs for optional ATW.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 15:00:20 +0800
+
 monado-xr (25.0.0+xr32~lumen1) unstable; urgency=medium
 
   * Package the native OpenXR IPC runtime, service library, headset driver and
