@@ -27,6 +27,7 @@ struct vultra_direct
 {
 	bool kms;
 	bool hold_inputs;
+	bool prepared_pose;
 	struct xrt_instance *instance;
 	struct xrt_system *system;
 	struct xrt_system_devices *devices;
@@ -255,6 +256,7 @@ vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame)
 		if (ret != XRT_SUCCESS) return ret;
 		comp_swapchain_shared_garbage_collect(&d->c->base.cscs);
 	}
+	d->prepared_pose = false;
 	int32_t ret = comp_direct_frame_begin(d->c->r, frame);
 	if (ret != VK_SUCCESS || !d->ipc) return ret;
 	d->latched_head.relation_flags = XRT_SPACE_RELATION_BITMASK_NONE;
@@ -309,7 +311,10 @@ vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], 
 	struct xrt_pose local[2];
 	struct xrt_fov fovs[2];
 	const struct xrt_vec3 default_eye_relation = {0.063f, 0, 0};
-	comp_direct_prepare_latch(c->r);
+	if (!d->prepared_pose) {
+		comp_direct_prepare_latch(c->r);
+		d->prepared_pose = true;
+	}
 	d->sensor_sample_ns = 0;
 	d->tracker_packets = 0;
 	xrt_result_t ret = XRT_SUCCESS;
