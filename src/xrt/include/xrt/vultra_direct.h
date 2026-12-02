@@ -10,7 +10,7 @@ extern "C" {
 
 struct vultra_direct;
 
-enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1 };
+enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1, VULTRA_KMS_ATW = 2, VULTRA_XCB_ATW = 3 };
 
 struct vultra_direct_eye
 {
@@ -96,6 +96,26 @@ vultra_direct_projections(struct vultra_direct *d, const struct vultra_direct_pr
 int32_t
 vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessengerCreateInfoEXT *validation,
                    struct vultra_direct **out, struct vultra_direct_gpu *gpu);
+
+// Available on the ATW targets only. The borrowed WSI image is valid between
+// begin and present. After a transfer the caller must restore PRESENT_SRC_KHR.
+struct vultra_direct_scanout {
+	VkImage image;
+	int64_t completed_frame, completed_ns;
+	uint64_t completed_gpu_ns;
+	uint64_t vblank_counter;
+	uint32_t has_gpu_time, has_vblank_counter;
+	int64_t sensor_sample_ns;
+	uint64_t tracker_packets;
+	int64_t physical_period_ns;
+};
+int32_t
+vultra_direct_scanout(struct vultra_direct *d, struct vultra_direct_scanout *out);
+
+// Freeze the current acquired OpenXR image leases during a segmented scene
+// render. Prediction feedback continues for clients on every physical scan.
+void
+vultra_direct_hold_inputs(struct vultra_direct *d, uint32_t hold);
 
 // Colour-only DONT_CARE target. The caller must write every pixel of this swapchain image.
 int32_t

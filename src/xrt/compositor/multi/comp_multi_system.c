@@ -689,13 +689,20 @@ comp_multi_reserve_direct_projections(struct xrt_system_compositor *sys, struct 
 	return ret;
 }
 
+void
+comp_multi_direct_timing(struct xrt_system_compositor *system, int64_t display_ns, int64_t period_ns)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(system);
+	broadcast_timings_to_clients(msc, display_ns);
+	broadcast_timings_to_pacers(msc, display_ns, period_ns, display_ns - os_monotonic_get_ns());
+}
+
 xrt_result_t
 comp_multi_display_frame(struct xrt_system_compositor *system, int64_t id, int64_t display_ns,
                          int64_t period_ns, struct comp_layer_image_refs *refs, uint64_t *sessions)
 {
 	struct multi_system_compositor *msc = multi_system_compositor(system);
-	broadcast_timings_to_clients(msc, display_ns);
-	broadcast_timings_to_pacers(msc, display_ns, period_ns, display_ns - os_monotonic_get_ns());
+	comp_multi_direct_timing(system, display_ns, period_ns);
 	os_mutex_lock(&msc->list_and_timing_lock);
 	xrt_result_t ret = transfer_layers_locked(msc, display_ns, id, refs, sessions);
 	os_mutex_unlock(&msc->list_and_timing_lock);

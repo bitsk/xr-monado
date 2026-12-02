@@ -148,6 +148,11 @@ struct comp_renderer
 	unsigned next_direct_timer_sample;
 #endif
 	int64_t direct_prepare_budget_ns;
+	struct {
+		int64_t id, done_ns;
+		uint64_t gpu_ns;
+		bool valid;
+	} direct_retired;
 	//! @name Durable members
 	//! @brief These don't require the images to be created and don't depend on it.
 	//! @{
@@ -489,8 +494,14 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 			if (valid) {
 				gpu_ns = end - start;
 			}
-		} else if (timing && vk->features.timestamp_valid_bits) {
+		} else if ((timing || c->direct_atw) && vk->features.timestamp_valid_bits) {
 			valid = render_resources_get_duration(&c->nr, &gpu_ns);
+		}
+		if (c->direct_atw) {
+			r->direct_retired.id = slot->frame_id;
+			r->direct_retired.done_ns = slot->complete_ns;
+			r->direct_retired.gpu_ns = gpu_ns;
+			r->direct_retired.valid = valid;
 		}
 		if (slot->resources.profile_passes) {
 			ret = render_log_passes(&c->nr, slot->frame_id, r->settings->use_compute);
@@ -718,7 +729,7 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 		image_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 
-	if (c->peek) {
+	if (c->peek || c->direct_atw) {
 		image_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	}
 
@@ -1366,6 +1377,23 @@ comp_renderer_destroy(struct comp_renderer **ptr_r)
 
 	free(r);
 	*ptr_r = NULL;
+}
+
+VkResult
+comp_direct_scanout(struct comp_renderer *r, struct vultra_direct_scanout *out)
+{
+	if (!out || !r->c->direct_atw || r->acquired_buffer < 0) return VK_ERROR_INITIALIZATION_FAILED;
+	struct comp_target *ct = r->c->target;
+	*out = (struct vultra_direct_scanout){
+	    .image = ct->images[r->acquired_buffer].handle,
+	    .completed_frame = r->direct_retired.done_ns ? r->direct_retired.id : -1,
+	    .completed_ns = r->direct_retired.done_ns,
+	    .completed_gpu_ns = r->direct_retired.gpu_ns,
+	    .has_gpu_time = r->direct_retired.valid,
+	    .vblank_counter = ct->vblank_counter,
+	    .has_vblank_counter = ct->has_vblank_counter,
+	};
+	return VK_SUCCESS;
 }
 
 VkResult

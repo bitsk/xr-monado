@@ -6,6 +6,7 @@
 #include "os/os_time.h"
 #include "util/u_device.h"
 #include "a081_optics.h"
+#include "a081_atw.h"
 #include "util/u_logging.h"
 #include <xr/head/production-v2/a081_tracking_client.h>
 #include <xr/head/production-v2/a081_qvr_pose.h>
@@ -183,19 +184,35 @@ static void set_display_interval(struct xrt_device *xdev, int64_t frame_ns)
 	pthread_mutex_unlock(&d->mutex);
 }
 
-static xrt_result_t get_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at, struct xrt_space_relation *out)
+static void
+sample_head(struct a081 *d, int64_t at, struct xrt_space_relation *out, int64_t *sample_ns, uint64_t *packets)
 {
-	struct a081 *d = (struct a081 *)xdev;
-	if (name != XRT_INPUT_GENERIC_HEAD_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
 	pthread_mutex_lock(&d->mutex);
-	const int64_t sample_ns = atomic_load(&d->running) ? d->sample_time_ns : 0;
+	*sample_ns = atomic_load(&d->running) ? d->sample_time_ns : 0;
+	*packets = d->stream_packets;
 	const int64_t frame_ns = d->frame_interval_ns;
 	const struct xrt_space_relation body = d->stock_relation;
 	pthread_mutex_unlock(&d->mutex);
+	a081_head_at(d->profile, &body, *sample_ns, os_monotonic_get_ns(), at, frame_ns, out);
+}
 
-	a081_head_at(d->profile, &body, sample_ns, os_monotonic_get_ns(), at,
-	             frame_ns, out);
+static xrt_result_t get_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at, struct xrt_space_relation *out)
+{
+	if (name != XRT_INPUT_GENERIC_HEAD_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
+	int64_t sample_ns;
+	uint64_t packets;
+	sample_head((struct a081 *)xdev, at, out, &sample_ns, &packets);
 	return XRT_SUCCESS;
+}
+
+bool
+a081_get_atw_views(struct xrt_device *xdev, int64_t at, struct xrt_space_relation *head, struct xrt_pose eyes[2],
+                   int64_t *sample_ns, uint64_t *packets)
+{
+	if (xdev->get_tracked_pose != get_pose) return false;
+	sample_head((struct a081 *)xdev, at, head, sample_ns, packets);
+	for (unsigned i = 0; i < 2; i++) u_device_get_view_pose(&calibrated_ipd, i, &eyes[i]);
+	return true;
 }
 
 static xrt_result_t get_views(struct xrt_device *d, const struct xrt_vec3 *eye_relation, int64_t at,

@@ -638,7 +638,7 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	VkCompositeAlphaFlagsKHR composite_alpha = 0;
 	if (surface_caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
 		composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-	} else if (surface_caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) {
+	} else if (!ct->c->direct_atw && (surface_caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)) {
 		composite_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
 	} else {
 		COMP_ERROR(ct->c, "Unsupported composite alpha");
@@ -1037,14 +1037,16 @@ comp_target_swapchain_update_timings(struct comp_target *ct)
 	}
 	bool trace = debug_get_bool_option_a081_frame_timing();
 #if defined(VK_EXT_display_control) && defined(VK_EXT_display_surface_counter)
-	if (trace) {
+	if (trace || ct->c->direct_atw) {
 		if (cts->surface.surface_counter_flags & VK_SURFACE_COUNTER_VBLANK_BIT_EXT) {
 			uint64_t counter;
 			struct vk_bundle *vk = get_vk(cts);
 			VkResult result = vk->vkGetSwapchainCounterEXT(vk->device, cts->swapchain.handle,
 			                                               VK_SURFACE_COUNTER_VBLANK_BIT_EXT, &counter);
 			VK_CHK_AND_RET(result, "vkGetSwapchainCounterEXT");
-			fprintf(stderr, "COMP_DISPLAY_COUNTER count=%" PRIu64 " observed_ns=%" PRIu64 "\n",
+			ct->has_vblank_counter = true;
+			ct->vblank_counter = counter;
+			if (trace) fprintf(stderr, "COMP_DISPLAY_COUNTER count=%" PRIu64 " observed_ns=%" PRIu64 "\n",
 			        counter, (uint64_t)os_monotonic_get_ns());
 		}
 	}

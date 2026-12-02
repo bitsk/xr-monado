@@ -23,6 +23,9 @@ comp_multi_reserve_direct_projections(struct xrt_system_compositor *sys, struct 
 
 enum comp_multi_clock { COMP_MULTI_RENDER_THREAD, COMP_MULTI_DISPLAY_OWNER };
 
+void
+comp_multi_direct_timing(struct xrt_system_compositor *sys, int64_t display_ns, int64_t period_ns);
+
 xrt_result_t
 comp_multi_display_frame(struct xrt_system_compositor *system, int64_t id, int64_t display_ns,
                          int64_t period_ns, struct comp_layer_image_refs *refs, uint64_t *sessions);

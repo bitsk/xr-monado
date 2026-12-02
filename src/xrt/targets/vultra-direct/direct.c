@@ -15,6 +15,7 @@
 #include "os/os_time.h"
 #ifdef XRT_BUILD_DRIVER_A081
 #include "../common/qiyu_controller_ray.h"
+#include "../common/a081_atw.h"
 #endif
 #include "math/m_api.h"
 
@@ -24,6 +25,7 @@
 struct vultra_direct
 {
 	bool kms;
+	bool hold_inputs;
 	struct xrt_instance *instance;
 	struct xrt_system *system;
 	struct xrt_system_devices *devices;
@@ -31,6 +33,8 @@ struct vultra_direct
 	struct comp_compositor *c;
 	VkCommandBuffer recording;
 	struct xrt_space_relation latched_head;
+	int64_t sensor_sample_ns;
+	uint64_t tracker_packets;
 	struct ipc_server *ipc;
 	struct xrt_system_compositor *clients;
 	struct comp_layer_image_refs frame_images;
@@ -43,10 +47,10 @@ int32_t
 vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessengerCreateInfoEXT *validation,
                    struct vultra_direct **out, struct vultra_direct_gpu *gpu)
 {
-	if (target != VULTRA_KMS && target != VULTRA_XCB) return VK_ERROR_INITIALIZATION_FAILED;
+	if ((unsigned)target > VULTRA_XCB_ATW) return VK_ERROR_INITIALIZATION_FAILED;
 	struct vultra_direct *d = calloc(1, sizeof(*d));
 	if (d == NULL) return VK_ERROR_OUT_OF_HOST_MEMORY;
-	d->kms = target == VULTRA_KMS;
+	d->kms = target == VULTRA_KMS || target == VULTRA_KMS_ATW;
 	struct xrt_instance_info info = {.app_info.application_name = "Vultra-Direct"};
 	int32_t ret = xrt_instance_create(&info, &d->instance);
 	if (ret != XRT_SUCCESS) goto fail;
@@ -57,7 +61,7 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
 	}
-	d->c = comp_direct_target_open(head, target == VULTRA_KMS ? "vk_display" : "x11", validation);
+	d->c = comp_direct_target_open(head, d->kms ? "vk_display" : "x11", validation, target >= VULTRA_KMS_ATW);
 	if (d->c == NULL) {
 		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
@@ -219,6 +223,24 @@ transfer_projection_images(struct vultra_direct *d, bool acquire)
 }
 
 int32_t
+vultra_direct_scanout(struct vultra_direct *d, struct vultra_direct_scanout *out)
+{
+	int32_t ret = comp_direct_scanout(d->c->r, out);
+	if (ret == VK_SUCCESS) {
+		out->sensor_sample_ns = d->sensor_sample_ns;
+		out->tracker_packets = d->tracker_packets;
+		out->physical_period_ns = d->c->frame_interval_ns;
+	}
+	return ret;
+}
+
+void
+vultra_direct_hold_inputs(struct vultra_direct *d, uint32_t hold)
+{
+	d->hold_inputs = d->c->direct_atw && hold != 0;
+}
+
+int32_t
 vultra_direct_overwrite_target(struct vultra_direct *d, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb)
 {
 	return comp_direct_overwrite_target(d->c->r, image, pass, fb);
@@ -236,6 +258,10 @@ vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame)
 	if (ret != VK_SUCCESS || !d->ipc) return ret;
 	d->latched_head.relation_flags = XRT_SPACE_RELATION_BITMASK_NONE;
 	d->recording = frame->cmd;
+	if (d->hold_inputs) {
+		comp_multi_direct_timing(d->clients, frame->predicted_display_ns, frame->display_period_ns);
+		return VK_SUCCESS;
+	}
 	ret = comp_multi_display_frame(d->clients, frame->frame_id, frame->predicted_display_ns,
 	                               frame->display_period_ns, &d->frame_images, d->sessions);
 	if (ret == XRT_SUCCESS) transfer_projection_images(d, true);
@@ -283,7 +309,14 @@ vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], 
 	struct xrt_fov fovs[2];
 	const struct xrt_vec3 default_eye_relation = {0.063f, 0, 0};
 	comp_direct_prepare_latch(c->r);
-	xrt_result_t ret = xrt_device_get_view_poses(c->xdev, &default_eye_relation,
+	d->sensor_sample_ns = 0;
+	d->tracker_packets = 0;
+	xrt_result_t ret = XRT_SUCCESS;
+#ifdef XRT_BUILD_DRIVER_A081
+	if (!(d->kms && c->direct_atw && a081_get_atw_views(c->xdev, c->frame.rendering.predicted_display_time_ns,
+	                                                   &head, local, &d->sensor_sample_ns, &d->tracker_packets)))
+#endif
+	ret = xrt_device_get_view_poses(c->xdev, &default_eye_relation,
 	                                            c->frame.rendering.predicted_display_time_ns, XRT_VIEW_TYPE_STEREO,
 	                                            2, &head, fovs, local);
 	if (ret != XRT_SUCCESS) return ret;
@@ -296,9 +329,9 @@ int32_t
 vultra_direct_present(struct vultra_direct *d, uint32_t acquire_count, const VkSemaphore *acquires,
                       uint32_t release_count, const VkSemaphore *releases)
 {
-	if (d->ipc) transfer_projection_images(d, false);
+	if (d->ipc && !d->hold_inputs) transfer_projection_images(d, false);
 	int32_t ret = comp_direct_frame_present(d->c->r, acquire_count, acquires, release_count, releases);
-	xrt_result_t release = comp_layer_image_refs_release(&d->frame_images);
+	xrt_result_t release = d->hold_inputs ? XRT_SUCCESS : comp_layer_image_refs_release(&d->frame_images);
 	return ret == VK_SUCCESS ? release : ret;
 }
 

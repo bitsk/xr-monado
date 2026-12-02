@@ -1194,7 +1194,7 @@ comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_composit
 }
 
 struct comp_compositor *
-comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation)
+comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw)
 {
 	const struct comp_target_factory *factory = NULL;
 	for (size_t i = 0; i < ARRAY_SIZE(ctfs); i++) {
@@ -1210,6 +1210,7 @@ comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDeb
 	struct comp_compositor *c = U_TYPED_CALLOC(struct comp_compositor);
 	if (c == NULL) return NULL;
 	c->direct_scene = true;
+	c->direct_atw = atw;
 	c->validation = validation;
 	c->xdev = xdev;
 	c->frame.waited.id = c->frame.rendering.id = -1;

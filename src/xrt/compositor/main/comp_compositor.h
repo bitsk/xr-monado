@@ -91,6 +91,7 @@ struct comp_compositor
 
 	//! A direct scene renderer supplies its own pipelines and records straight into the target.
 	bool direct_scene;
+	bool direct_atw;
 	const VkDebugUtilsMessengerCreateInfoEXT *validation;
 	VkDebugUtilsMessengerEXT validation_messenger;
 
@@ -244,7 +245,7 @@ xrt_result_t
 comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_compositor **out);
 
 struct comp_compositor *
-comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation);
+comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw);
 
 #ifdef __cplusplus
 }

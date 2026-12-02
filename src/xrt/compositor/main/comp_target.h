@@ -166,6 +166,10 @@ struct comp_target
 	//! Whether wait_for_present is supported by this comp_target.
 	bool wait_for_present_supported;
 
+	//! Monotonic scan counter returned by the current physical display surface.
+	bool has_vblank_counter;
+	uint64_t vblank_counter;
+
 	/*
 	 *
 	 * Vulkan functions.
