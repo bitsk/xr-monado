@@ -63,6 +63,8 @@ struct vultra_direct_controller_ray
 	struct vultra_direct_pose grip;
 	float aim_orientation[4];
 	uint32_t controls_valid;
+	float squeeze, stick[2];
+	uint32_t secondary, thumb_click, back, stick_valid;
 };
 
 // Returns one for a fresh physical sample. XCB and unsupported devices always return zero.
@@ -70,7 +72,7 @@ VkRenderPass
 vultra_direct_controller_pass(struct vultra_direct *d);
 
 int32_t
-vultra_direct_read_controller_state(struct vultra_direct *d, uint32_t hand, struct vultra_direct_controller_ray *out);
+vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, uint32_t bytes, struct vultra_direct_controller_ray *out);
 
 enum vultra_projection_flags {
 	VULTRA_PROJECTION_SOURCE_ALPHA = 1u,

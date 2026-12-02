@@ -220,6 +220,9 @@ qiyu_read_physical_ray(xrt_device *dev, uint32_t side, uint64_t now, qiyu_contro
     xrt_vec3 direction;
     math_quat_rotate_vec3(&aim.orientation, &forward, &direction);
     *out = {sample.received_ns, sample.packet.sample_monotonic_ns + A081_CONTROLLER_POSE_MAX_AGE_NS, aim.position, direction,
-            buttons.trigger_value, qiyu::anchored_pose(sample.packet, hand.pair->grip), aim, controls_valid};
+            buttons.trigger_value, qiyu::anchored_pose(sample.packet, hand.pair->grip), aim, controls_valid,
+            buttons.face0_click, buttons.joystick_click, buttons.face1_click || (side == 0 && buttons.system_click),
+            (buttons.valid_fields & A081_CONTROLLER_CONTROLS_JOYSTICK) != 0,
+            buttons.grip_value, {buttons.joystick_x, buttons.joystick_y}};
     return true;
 }

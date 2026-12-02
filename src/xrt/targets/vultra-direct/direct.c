@@ -95,9 +95,9 @@ vultra_direct_controller_pass(struct vultra_direct *d)
 }
 
 int32_t
-vultra_direct_read_controller_state(struct vultra_direct *d, uint32_t hand, struct vultra_direct_controller_ray *out)
+vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, uint32_t bytes, struct vultra_direct_controller_ray *out)
 {
-	if (!d || !d->kms || hand >= 2 || !out) return 0;
+	if (!d || !d->kms || hand >= 2 || bytes != sizeof(*out) || !out) return 0;
 #ifdef XRT_BUILD_DRIVER_A081
 	const uint64_t now = os_monotonic_get_ns();
 	for (size_t i = 0; i < d->devices->static_xdev_count; ++i) {
@@ -112,7 +112,8 @@ vultra_direct_read_controller_state(struct vultra_direct *d, uint32_t hand, stru
 		    .grip = {{ray.grip.orientation.x, ray.grip.orientation.y, ray.grip.orientation.z, ray.grip.orientation.w},
 		             {ray.grip.position.x, ray.grip.position.y, ray.grip.position.z}},
 		    .aim_orientation = {ray.aim.orientation.x, ray.aim.orientation.y, ray.aim.orientation.z, ray.aim.orientation.w},
-		    .controls_valid = ray.controls_valid};
+		    .controls_valid = ray.controls_valid, .squeeze = ray.squeeze, .stick = {ray.stick[0], ray.stick[1]},
+		    .secondary = ray.secondary, .thumb_click = ray.thumb_click, .back = ray.back, .stick_valid = ray.stick_valid};
 		return 1;
 	}
 #endif
