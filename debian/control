@@ -46,6 +46,7 @@ Description: Native Monado IPC service and Vulkan compositor for XR
 Package: xr-monado-direct
 Architecture: arm64
 Depends: ${misc:Depends}, ${shlibs:Depends}
+Breaks: xr-shell-direct (<< 0.3.28+lumen8)
 Description: In-process Vulkan display and tracking provider for Vultra-Direct
  Exposes a paced Vulkan display target and late head poses to the desktop scene
  renderer. The package contains the direct provider library and its C header.
