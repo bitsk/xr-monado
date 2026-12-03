@@ -10,7 +10,7 @@ extern "C" {
 
 struct vultra_direct;
 
-enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1, VULTRA_KMS_ATW = 2, VULTRA_XCB_ATW = 3, VULTRA_DISABLE_FFR = 4 };
+enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1, VULTRA_KMS_ATW = 2, VULTRA_XCB_ATW = 3, VULTRA_DISABLE_FFR = 4, VULTRA_REALTIME = 8 };
 
 struct vultra_direct_eye
 {

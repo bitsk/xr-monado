@@ -23,6 +23,12 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#ifdef XRT_OS_LINUX
+#include <errno.h>
+#include <sched.h>
+#include <string.h>
+#include <sys/mman.h>
+#endif
 
 
 /*
@@ -446,6 +452,19 @@ run_vblank_event_thread(void *ptr)
 
 	os_thread_helper_name(&cts->vblank.event_thread, "VBlank Events");
 	U_TRACE_SET_THREAD_NAME("VBlank Events");
+#ifdef XRT_OS_LINUX
+	if (ct->c->direct_realtime) {
+		struct sched_param param = {.sched_priority = 55};
+		if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0 ||
+		    sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &param) != 0) {
+			COMP_ERROR(ct->c, "VBlank realtime setup: %s", strerror(errno));
+			os_thread_helper_lock(&cts->vblank.event_thread);
+			cts->vblank.result = VK_ERROR_INITIALIZATION_FAILED;
+			os_thread_helper_unlock(&cts->vblank.event_thread);
+			return NULL;
+		}
+	}
+#endif
 
 	os_thread_helper_lock(&cts->vblank.event_thread);
 

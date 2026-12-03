@@ -93,6 +93,7 @@ struct comp_compositor
 	bool direct_scene;
 	bool direct_ffr;
 	bool direct_atw;
+	bool direct_realtime;
 	const VkDebugUtilsMessengerCreateInfoEXT *validation;
 	VkDebugUtilsMessengerEXT validation_messenger;
 
@@ -246,7 +247,7 @@ xrt_result_t
 comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_compositor **out);
 
 struct comp_compositor *
-comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw, bool ffr);
+comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw, bool ffr, bool realtime);
 
 #ifdef __cplusplus
 }

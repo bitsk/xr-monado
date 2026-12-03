@@ -55,7 +55,8 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
                    struct vultra_direct **out, struct vultra_direct_gpu *gpu)
 {
 	bool ffr = ((unsigned)target & VULTRA_DISABLE_FFR) == 0;
-	target = (enum vultra_direct_target)((unsigned)target & ~VULTRA_DISABLE_FFR);
+	bool realtime = ((unsigned)target & VULTRA_REALTIME) != 0;
+	target = (enum vultra_direct_target)((unsigned)target & ~(VULTRA_DISABLE_FFR | VULTRA_REALTIME));
 	if ((unsigned)target > VULTRA_XCB_ATW) return VK_ERROR_INITIALIZATION_FAILED;
 	struct vultra_direct *d = calloc(1, sizeof(*d));
 	if (d == NULL) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -71,7 +72,7 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
 	}
-	d->c = comp_direct_target_open(head, d->kms ? "vk_display" : "x11", validation, target >= VULTRA_KMS_ATW, ffr);
+	d->c = comp_direct_target_open(head, d->kms ? "vk_display" : "x11", validation, target >= VULTRA_KMS_ATW, ffr, realtime);
 	if (d->c == NULL) {
 		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
