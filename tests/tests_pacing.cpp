@@ -541,6 +541,37 @@ TEST_CASE("FIFO scan feedback corrects display prediction independently of rende
 	u_pc_destroy(&upc);
 }
 
+TEST_CASE("Direct FIFO uses distinct scan edges for consecutive pose targets after a late wake")
+{
+	constexpr int64_t period = 11112963, start = 100 * period;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	u_pc_phase_scan_every_vblank(upc);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto first = predict(start);
+	auto second = predict(first.wake_up_time_ns);
+	const int64_t offset = first.predicted_display_time_ns - first.desired_present_time_ns;
+	const int64_t edge = first.desired_present_time_ns + 2 * period;
+	u_pc_update_vblank_from_display_control(upc, edge);
+	upc->present_bounds(upc, first.frame_id, edge - 1000, edge + 500);
+	auto third = predict(edge + 100000);
+	CHECK(third.wake_up_time_ns == edge + 100000);
+	CHECK(third.predicted_display_time_ns == edge + 2 * period + offset);
+	// A second ID apparently observed at the same scan cannot remove one
+	// period of FIFO latency from all following head-pose predictions.
+	upc->present_bounds(upc, second.frame_id, edge - 1000, edge + 500);
+	auto fourth = predict(edge + period);
+	CHECK(fourth.predicted_display_time_ns == third.predicted_display_time_ns + period);
+	CHECK(fourth.desired_present_time_ns == third.desired_present_time_ns + period);
+	u_pc_destroy(&upc);
+}
+
 TEST_CASE("FIRST_PIXEL_OUT thread wake jitter does not shift the next display target")
 {
 	constexpr int64_t period = 11112963, start = period * 100;

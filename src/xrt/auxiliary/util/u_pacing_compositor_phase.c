@@ -126,6 +126,7 @@ struct phase_timing
 	int64_t scan_observations[32];
 	unsigned next_scan_observation;
 	int64_t last_observed_id;
+	int64_t last_observed_edge_ns;
 	int64_t fifo_delay_ns;
 
 	//! This won't run out, trust me.
@@ -197,6 +198,7 @@ pc_begin_session(struct u_pacing_compositor *upc)
 	U_ZERO_ARRAY(ft->scan_observations);
 	ft->fifo_delay_ns = 0;
 	ft->last_observed_id = ft->frame_id_generator;
+	ft->last_observed_edge_ns = 0;
 	ft->cpu_budget_ns = 0;
 	os_mutex_lock(&ft->completion_lock);
 	ft->first_session_frame_id = ft->frame_id_generator + 1;
@@ -333,12 +335,25 @@ pc_predict(struct u_pacing_compositor *upc,
 	// An independent warp can still meet the next scan after a heavy source
 	// frame. Its queue/fence budget controls wake-up lead. Counting that lead
 	// again when choosing a scan would deliberately skip a display interval.
-	int64_t margin = ft->scan_every_vblank && ft->last_target_ns ? U_TIME_HALF_MS_IN_NS : lead;
+	// With queued FIFO frames, a late CPU wake can still submit for the next
+	// free scan. Skipping a work slot here puts a bubble in that queue.
+	int64_t margin = lead;
+	if (ft->scan_every_vblank && ft->last_target_ns) {
+		margin = ft->last_observed_edge_ns ? -period + 1 : U_TIME_HALF_MS_IN_NS;
+	}
 	int64_t earliest = MAX(now_ns + margin, ft->last_target_ns + period / 2);
 	int64_t phase = ft->last_present_time_ns;
 	int64_t steps = MAX(INT64_C(0), (earliest - phase + period - 1) / period);
 	int64_t desired_present_time_ns = phase + steps * period;
-	int64_t predicted_display_time_ns = calc_display_time(ft, desired_present_time_ns + ft->fifo_delay_ns);
+	int64_t scan_ns = desired_present_time_ns + ft->fifo_delay_ns;
+	if (ft->scan_every_vblank && ft->last_observed_edge_ns) {
+		// FIFO can display only one ID per scan. A delay measured for one
+		// older frame is not an offset to add to every future work slot.
+		int64_t fifo_edge = ft->last_observed_edge_ns + (frame_id - ft->last_observed_id) * period;
+		int64_t ready_steps = MAX(INT64_C(0), (now_ns + lead - phase + period - 1) / period);
+		scan_ns = MAX(phase + ready_steps * period, fifo_edge);
+	}
+	int64_t predicted_display_time_ns = calc_display_time(ft, scan_ns);
 
 	int64_t wake_up_time_ns = MAX(now_ns, desired_present_time_ns - lead);
 	int64_t present_slop_ns = U_TIME_HALF_MS_IN_NS;
@@ -502,7 +517,16 @@ pc_present_bounds(struct u_pacing_compositor *upc, int64_t frame_id, int64_t low
 	if (f == NULL) {
 		return;
 	}
+	if (ft->scan_every_vblank && ft->last_observed_edge_ns) {
+		const int64_t earliest = ft->last_observed_edge_ns + (frame_id - ft->last_observed_id) * period;
+		// FIRST_PIXEL_OUT is observed by a host waiter. Two present IDs
+		// assigned to one refresh cannot establish a new scanout anchor.
+		if (edge < earliest - period / 2) {
+			return;
+		}
+	}
 	ft->last_observed_id = frame_id;
+	ft->last_observed_edge_ns = edge;
 	int64_t cycles = (edge - f->predicted_present_time_ns + period / 2) / period;
 	ft->fifo_delay_ns = MAX(INT64_C(0), cycles) * period;
 }
