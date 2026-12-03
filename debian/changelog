@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr32~lumen9) unstable; urgency=medium
+
+  * Keep controller input live when a newer packet carries an older SDK measurement.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 22:50:35 +0800
+
 monado-xr (25.0.0+xr32~lumen8) unstable; urgency=medium
 
   * Pace late Direct FIFO wakes and expose opaque sessions and isolated replay input.

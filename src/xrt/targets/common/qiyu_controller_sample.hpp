@@ -45,16 +45,26 @@ inline const char *consume_packet(Sample (&samples)[2], uint64_t &session,
         (!p.sample_monotonic_ns || p.sample_monotonic_ns > p.send_monotonic_ns)) return "sample clock";
     Sample &s = samples[p.hand];
     if (p.sequence <= s.packet.sequence) return "sequence";
-    if ((p.flags & s.packet.flags & A081_CONTROLLER_CLOCK_VALID) &&
-        p.sample_monotonic_ns < s.packet.sample_monotonic_ns) return "sample clock reversal";
     const bool fresh = now - p.send_monotonic_ns < A081_CONTROLLER_POSE_MAX_AGE_NS;
     session = p.session_id;
     float norm_squared = 0;
     for (float value : p.orientation_xyzw) norm_squared += value * value;
-    s.trackable = fresh && (p.flags & A081_CONTROLLER_POSE_REQUIRED_FLAGS) == A081_CONTROLLER_POSE_REQUIRED_FLAGS &&
+    const bool trackable = fresh && (p.flags & A081_CONTROLLER_POSE_REQUIRED_FLAGS) == A081_CONTROLLER_POSE_REQUIRED_FLAGS &&
                   p.coordinate_profile == A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW && p.confidence >= .1f &&
                   std::fabs(norm_squared - 1.f) < .01f;
-    s.packet = p;
+    // A newer radio packet may carry an older SDK measurement after a visual
+    // update. Preserve the newest valid pose and its original expiry, while
+    // applying button transitions in packet sequence order.
+    if (trackable && s.trackable && p.sample_monotonic_ns < s.packet.sample_monotonic_ns) {
+        s.packet.sequence = p.sequence;
+        s.packet.send_monotonic_ns = p.send_monotonic_ns;
+        s.packet.controls = p.controls;
+        s.packet.joystick = p.joystick;
+        s.packet.flags = (s.packet.flags & ~A081_CONTROLLER_CONTROLS_VALID) | (p.flags & A081_CONTROLLER_CONTROLS_VALID);
+    } else {
+        s.trackable = trackable;
+        s.packet = p;
+    }
     s.received_ns = fresh ? now : 0;
     return nullptr;
 }

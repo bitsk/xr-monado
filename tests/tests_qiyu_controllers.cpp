@@ -103,6 +103,23 @@ TEST_CASE("Qiyu drains aged SDK measurements and accepts the next fresh controll
     REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
     CHECK(qiyu::tracked_pose(hands[0], now));
     CHECK(qiyu::inputs(hands[0], now).face0_click);
+    // A delayed SDK measurement carries a new radio button release.
+    ++p.sequence;
+    p.sample_monotonic_ns -= 20000000;
+    p.position[0] = 1;
+    p.controls = A081_CONTROLLER_CONTROLS_MODE1 << 24;
+    REQUIRE(qiyu::consume_packet(hands, session, p, now) == nullptr);
+    CHECK(hands[0].packet.position[0] == 0);
+    CHECK(hands[0].packet.sample_monotonic_ns == now);
+    CHECK_FALSE(qiyu::inputs(hands[0], now).face0_click);
+    CHECK_FALSE(qiyu::tracked_pose(hands[0], now + A081_CONTROLLER_POSE_MAX_AGE_NS));
+    CHECK(qiyu::consume_packet(hands, session, p, now) != nullptr);
+    ++p.sequence;
+    p.send_monotonic_ns = p.sample_monotonic_ns = now + 1;
+    REQUIRE(qiyu::consume_packet(hands, session, p, now + 1) == nullptr);
+    CHECK(hands[0].packet.position[0] == 1);
+    CHECK(qiyu::tracked_pose(hands[0], now + 1));
+    p.send_monotonic_ns = now;
     ++p.sequence;
     p.flags = 0;
     p.sample_monotonic_ns = 0;

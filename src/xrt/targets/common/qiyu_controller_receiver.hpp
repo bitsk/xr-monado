@@ -14,8 +14,7 @@
 #include <unistd.h>
 
 namespace qiyu {
-// The relay drops a subscriber whose kernel queue fills. Drain while no XR
-// application is polling actions, retaining just the latest sample per hand.
+// Drain independently of XR action polling, retaining the latest sample per hand.
 class ControllerReceiver {
     int fd = -1;
     os_thread thread{};
