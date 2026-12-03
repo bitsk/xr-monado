@@ -785,6 +785,7 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    .optional_device_extensions = optional_device_ext_list,
 	    .log_level = c->settings.log_level,
 	    .direct_scene = c->direct_scene,
+	    .direct_realtime = c->direct_realtime,
 	    .validation = c->validation,
 	    .validation_messenger = &c->validation_messenger,
 	    .only_compute_queue = c->settings.use_compute,

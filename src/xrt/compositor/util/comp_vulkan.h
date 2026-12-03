@@ -63,6 +63,7 @@ struct comp_vulkan_arguments
 	int client_gpu_index;
 
 	bool direct_scene;
+	bool direct_realtime;
 	const VkDebugUtilsMessengerCreateInfoEXT *validation;
 	VkDebugUtilsMessengerEXT *validation_messenger;
 };

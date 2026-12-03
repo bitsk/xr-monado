@@ -297,8 +297,8 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args,
 		return ret;
 	}
 
-	// The desktop render loop is paced on the CRTC; it needs an ordinary graphics queue.
-	size_t first_priority = vk_args->direct_scene ? ARRAY_SIZE(prios) - 1 : 0;
+	// Unprivileged desktop sessions request the ordinary queue explicitly.
+	size_t first_priority = vk_args->direct_scene && !vk_args->direct_realtime ? ARRAY_SIZE(prios) - 1 : 0;
 	for (size_t i = first_priority; i < ARRAY_SIZE(prios); i++) {
 		ret = vk_create_device(                  //
 		    vk,                                  //
@@ -316,7 +316,7 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args,
 		}
 
 		// Try a lower priority.
-		if (ret == VK_ERROR_NOT_PERMITTED_EXT) {
+		if (ret == VK_ERROR_NOT_PERMITTED_EXT && !vk_args->direct_realtime) {
 			continue;
 		}
 
