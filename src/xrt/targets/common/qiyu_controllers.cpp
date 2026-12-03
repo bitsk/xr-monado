@@ -215,10 +215,8 @@ qiyu_controller_pair_create(const char *path, xrt_tracking_origin *origin, xrt_d
         delete pair;
         return XRT_ERROR_IPC_FAILURE;
     }
-    if (!strcmp(profile->device, "a081")) {
-        const std::string relay(path);
-        pair->haptic_endpoint = relay.substr(0, relay.rfind('/') + 1) + "haptic.sock";
-    }
+    const std::string relay(path);
+    pair->haptic_endpoint = relay.substr(0, relay.rfind('/') + 1) + "haptic.sock";
     configure(pair->controllers[0], pair, 0, origin, *profile);
     configure(pair->controllers[1], pair, 1, origin, *profile);
     *left = &pair->controllers[0].base;
