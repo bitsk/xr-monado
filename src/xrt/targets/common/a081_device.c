@@ -205,6 +205,45 @@ static xrt_result_t get_pose(struct xrt_device *xdev, enum xrt_input_name name, 
 	return XRT_SUCCESS;
 }
 
+// Only the explicitly isolated display owner installs this provider, before
+// exporting the device to any OpenXR client. Its input is a sampled eye-centre
+// pose in XR coordinates, so it does not pass through the OEM body transform.
+static xrt_result_t
+get_replay_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at, struct xrt_space_relation *out)
+{
+	if (name != XRT_INPUT_GENERIC_HEAD_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
+	struct a081 *d = (struct a081 *)xdev;
+	pthread_mutex_lock(&d->mutex);
+	*out = d->stock_relation;
+	if (os_monotonic_get_ns() - d->sample_time_ns > 100 * U_TIME_1MS_IN_NS)
+		out->relation_flags = 0;
+	pthread_mutex_unlock(&d->mutex);
+	return XRT_SUCCESS;
+}
+
+bool
+a081_enable_replay_head(struct xrt_device *xdev)
+{
+	if (xdev->get_tracked_pose != get_pose) return false;
+	struct a081 *d = (struct a081 *)xdev;
+	atomic_store(&d->running, false);
+	if (d->started) pthread_join(d->thread, NULL);
+	d->started = false;
+	reset_stream_tracking(d);
+	xdev->get_tracked_pose = get_replay_pose;
+	return true;
+}
+
+void
+a081_replay_head_sample(struct xrt_device *xdev, const struct xrt_space_relation *head, int64_t sample_ns)
+{
+	struct a081 *d = (struct a081 *)xdev;
+	pthread_mutex_lock(&d->mutex);
+	d->stock_relation = *head;
+	d->sample_time_ns = sample_ns;
+	pthread_mutex_unlock(&d->mutex);
+}
+
 bool
 a081_get_atw_views(struct xrt_device *xdev, int64_t at, struct xrt_space_relation *head, struct xrt_pose eyes[2],
                    int64_t *sample_ns, uint64_t *packets)

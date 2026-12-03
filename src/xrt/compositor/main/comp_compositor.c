@@ -1182,7 +1182,9 @@ xrt_result_t
 comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_compositor **out)
 {
 	struct xrt_system_compositor_info info = {0};
-	compositor_client_info(c, c->xdev, XRT_VIEW_TYPE_STEREO, 2, c->settings.viewport_scale, &info);
+	// Direct reprojects client images into the native optical mesh. Recommend
+	// at most the actual per-eye display grid. Clients retain the full maximum.
+	compositor_client_info(c, c->xdev, XRT_VIEW_TYPE_STEREO, 2, MIN(c->settings.viewport_scale, 1.0f), &info);
 	info.max_layers = COMP_MULTI_DIRECT_PROJECTIONS;
 	c->base.base.base.info.requires_external_frame_sync = 1;
 	info.refresh_rate_count = 1;

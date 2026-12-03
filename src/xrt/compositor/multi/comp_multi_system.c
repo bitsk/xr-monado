@@ -113,7 +113,7 @@ static xrt_result_t
 transfer_layers_locked(struct multi_system_compositor *msc,
                        int64_t display_time_ns,
                        int64_t system_frame_id,
-                       struct comp_layer_image_refs *refs, uint64_t *sessions)
+                       struct comp_layer_image_refs *refs, struct comp_multi_direct_layer *layers)
 {
 	COMP_TRACE_MARKER();
 
@@ -234,7 +234,12 @@ transfer_layers_locked(struct multi_system_compositor *msc,
 			if (ret != XRT_SUCCESS) {
 				return ret;
 			}
-			if (sessions) sessions[layer_count - 1] = mc->session_id;
+			if (layers) {
+				layers[layer_count - 1] = (struct comp_multi_direct_layer){
+				    .session_id = mc->session_id,
+				    .opaque_base = !mc->xsi.is_overlay && mc->delivered.data.env_blend_mode == XRT_BLEND_MODE_OPAQUE,
+				};
+			}
 			ret = submit_layer(xc, layer);
 			if (ret != XRT_SUCCESS) {
 				return ret;
@@ -689,6 +694,26 @@ comp_multi_reserve_direct_projections(struct xrt_system_compositor *sys, struct 
 	return ret;
 }
 
+xrt_result_t
+comp_multi_exit_opaque_session(struct xrt_system_compositor *sys, uint64_t session)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(sys);
+	os_mutex_lock(&msc->list_and_timing_lock);
+	xrt_result_t ret = XRT_SUCCESS;
+	for (unsigned i = 0; i < ARRAY_SIZE(msc->clients); i++) {
+		struct multi_compositor *mc = msc->clients[i];
+		if (mc && mc->session_id == session && !mc->xsi.is_overlay && mc->state.visible &&
+		    mc->state.session_active && mc->delivered.active &&
+		    mc->delivered.data.env_blend_mode == XRT_BLEND_MODE_OPAQUE) {
+			union xrt_session_event event = {.type = XRT_SESSION_EVENT_REQUEST_EXIT};
+			ret = xrt_session_event_sink_push(mc->xses, &event);
+			break;
+		}
+	}
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return ret;
+}
+
 void
 comp_multi_direct_timing(struct xrt_system_compositor *system, int64_t display_ns, int64_t period_ns)
 {
@@ -699,12 +724,12 @@ comp_multi_direct_timing(struct xrt_system_compositor *system, int64_t display_n
 
 xrt_result_t
 comp_multi_display_frame(struct xrt_system_compositor *system, int64_t id, int64_t display_ns,
-                         int64_t period_ns, struct comp_layer_image_refs *refs, uint64_t *sessions)
+                         int64_t period_ns, struct comp_layer_image_refs *refs, struct comp_multi_direct_layer *layers)
 {
 	struct multi_system_compositor *msc = multi_system_compositor(system);
 	comp_multi_direct_timing(system, display_ns, period_ns);
 	os_mutex_lock(&msc->list_and_timing_lock);
-	xrt_result_t ret = transfer_layers_locked(msc, display_ns, id, refs, sessions);
+	xrt_result_t ret = transfer_layers_locked(msc, display_ns, id, refs, layers);
 	os_mutex_unlock(&msc->list_and_timing_lock);
 	return ret;
 }

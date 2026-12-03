@@ -30,6 +30,7 @@ struct vultra_direct
 	bool kms;
 	bool hold_inputs;
 	bool prepared_pose;
+	bool replay_clients;
 	struct xrt_instance *instance;
 	struct xrt_system *system;
 	struct xrt_system_devices *devices;
@@ -45,7 +46,7 @@ struct vultra_direct
 	struct xrt_system_compositor *clients;
 	struct comp_layer_image_refs frame_images;
 	struct vultra_direct_projection projections[XRT_MAX_LAYERS];
-	uint64_t sessions[XRT_MAX_LAYERS];
+	struct comp_multi_direct_layer layers[XRT_MAX_LAYERS];
 
 };
 
@@ -226,12 +227,60 @@ vultra_direct_start_clients(struct vultra_direct *d)
 	                                     comp_multi_reserve_direct_projections, &d->ipc);
 }
 
+int32_t
+vultra_direct_start_replay_clients(struct vultra_direct *d)
+{
+#ifdef XRT_BUILD_DRIVER_A081
+	if (d->ipc || d->devices->static_xdev_count != 1 || !a081_enable_replay_head(d->c->xdev))
+		return XRT_ERROR_INVALID_ARGUMENT;
+	d->replay_clients = true;
+	return vultra_direct_start_clients(d);
+#else
+	return XRT_ERROR_INPUT_UNSUPPORTED;
+#endif
+}
+
+int32_t
+vultra_direct_replay_head(struct vultra_direct *d, const struct vultra_direct_pose *pose, int64_t stamp)
+{
+#ifdef XRT_BUILD_DRIVER_A081
+	if (!d->replay_clients) return XRT_ERROR_INVALID_ARGUMENT;
+	struct xrt_space_relation head = {0};
+	memcpy(&head.pose.orientation, pose->orientation, sizeof(pose->orientation));
+	memcpy(&head.pose.position, pose->position, sizeof(pose->position));
+	head.relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	                      XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
+	d->latched_head = head;
+	a081_replay_head_sample(d->c->xdev, &head, stamp);
+	return XRT_SUCCESS;
+#else
+	return XRT_ERROR_INPUT_UNSUPPORTED;
+#endif
+}
+
+int32_t
+vultra_direct_exit_session(struct vultra_direct *d, uint64_t session)
+{
+	return d->clients ? comp_multi_exit_opaque_session(d->clients, session) : XRT_ERROR_INVALID_ARGUMENT;
+}
+
 static void
 projection_rect(const struct xrt_layer_data *layer, const struct xrt_sub_image *sub, float dst[4])
 {
 	struct xrt_normalized_rect rect;
 	set_post_transform_rect(layer, &sub->norm_rect, false, &rect);
 	dst[0] = rect.x; dst[1] = rect.y; dst[2] = rect.w; dst[3] = rect.h;
+}
+
+uint64_t
+vultra_direct_opaque_session(struct vultra_direct *d)
+{
+	for (uint32_t n = 0; n < d->c->base.layer_accum.layer_count; n++) {
+		if (d->layers[n].opaque_base) {
+			return d->layers[n].session_id;
+		}
+	}
+	return 0;
 }
 
 int32_t
@@ -245,7 +294,7 @@ vultra_direct_projections(struct vultra_direct *d, const struct vultra_direct_pr
 		const bool depth = data->type == XRT_LAYER_PROJECTION_DEPTH;
 		struct vultra_direct_projection *out = &d->projections[n];
 		*out = (struct vultra_direct_projection){
-		    .display_ns = data->timestamp, .session_id = d->sessions[n],
+		    .display_ns = data->timestamp, .session_id = d->layers[n].session_id,
 		    .flags = ((data->flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT) ? VULTRA_PROJECTION_SOURCE_ALPHA : 0) |
 		             (is_layer_unpremultiplied(data) ? VULTRA_PROJECTION_STRAIGHT_ALPHA : 0) |
 		             (is_layer_view_space(data) ? VULTRA_PROJECTION_VIEW_SPACE : 0)};
@@ -356,7 +405,7 @@ vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame)
 		return VK_SUCCESS;
 	}
 	ret = comp_multi_display_frame(d->clients, frame->frame_id, frame->predicted_display_ns,
-	                               frame->display_period_ns, &d->frame_images, d->sessions);
+	                               frame->display_period_ns, &d->frame_images, d->layers);
 	if (ret == XRT_SUCCESS) transfer_projection_images(d, true);
 	return ret;
 }

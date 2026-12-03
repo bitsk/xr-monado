@@ -114,6 +114,19 @@ struct vultra_direct_projection {
 // Start the normal OpenXR IPC endpoint on the existing physical device and graphics queue.
 int32_t
 vultra_direct_start_clients(struct vultra_direct *d);
+int32_t
+vultra_direct_start_replay_clients(struct vultra_direct *d);
+
+int32_t
+vultra_direct_replay_head(struct vultra_direct *d, const struct vultra_direct_pose *pose, int64_t stamp);
+
+int32_t
+vultra_direct_exit_session(struct vultra_direct *d, uint64_t session);
+
+// Base session for the acquired frame, or zero if the desktop is visible.
+uint64_t
+vultra_direct_opaque_session(struct vultra_direct *d);
+
 // CPU array valid throughout this acquired frame. Its VkImageViews remain alive through GPU completion.
 int32_t
 vultra_direct_projections(struct vultra_direct *d, const struct vultra_direct_projection **layers, uint32_t *count);
