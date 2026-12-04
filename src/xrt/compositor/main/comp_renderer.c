@@ -58,6 +58,7 @@
 #include <errno.h>
 
 DEBUG_GET_ONCE_BOOL_OPTION(a081_frame_timing, "XRT_A081_COMPOSITOR_TIMING", false)
+DEBUG_GET_ONCE_NUM_OPTION(direct_latch_tail_us, "XRT_DIRECT_LATCH_TAIL_US", 150)
 
 
 /*
@@ -1612,7 +1613,25 @@ comp_direct_prepare_latch(struct comp_renderer *r)
 	int64_t previous = r->direct_prepare_budget_ns;
 	r->direct_prepare_budget_ns += (prepare - previous) / (prepare > previous ? 2 : 8);
 
-	int64_t read_ns = ready;
+	// Leave a short tail for the final pose latch. Negative or excessively
+	// large diagnostic settings cannot turn the whole frame into a spin.
+	const int tail_us = debug_get_num_option_direct_latch_tail_us();
+	const int64_t deadline = target - 1000 * MIN(500, MAX(0, tail_us));
+	int64_t read_ns = os_monotonic_get_ns();
+	if (read_ns < deadline) {
+#ifdef XRT_OS_LINUX
+		int error = direct_sleep_until(deadline);
+		if (error != 0) {
+			COMP_ERROR(r->c, "Direct pose timer: %s", strerror(error));
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
+#else
+		os_nanosleep(deadline - read_ns);
+#endif
+		read_ns = os_monotonic_get_ns();
+		slot->direct_latch_deadline_ns = deadline;
+		slot->direct_latch_wake_ns = read_ns;
+	}
 	while (read_ns < target) {
 		read_ns = os_monotonic_get_ns();
 	}

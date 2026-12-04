@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr32~lumen13) unstable; urgency=medium
+
+  * Sleep to the Direct pose deadline and report latch and timer overshoot.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 11:31:42 +0800
+
 monado-xr (25.0.0+xr32~lumen12) unstable; urgency=medium
 
   * Request the realtime Vulkan queue on the privileged Direct path.
