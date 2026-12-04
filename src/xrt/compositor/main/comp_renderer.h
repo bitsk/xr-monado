@@ -83,7 +83,7 @@ comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu);
 VkResult
 comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out);
 
-void
+VkResult
 comp_direct_prepare_latch(struct comp_renderer *r);
 
 VkResult

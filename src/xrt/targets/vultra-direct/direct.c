@@ -445,18 +445,28 @@ vultra_direct_views_at(struct vultra_direct *d, int64_t at, struct vultra_direct
 }
 
 int32_t
-vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], uint32_t *flags)
+vultra_direct_prepare_latch(struct vultra_direct *d)
 {
 	struct comp_compositor *c = d->c;
 	if (c->frame.rendering.id < 0) return VK_ERROR_INITIALIZATION_FAILED;
+	if (!d->prepared_pose) {
+		VkResult wait = comp_direct_prepare_latch(c->r);
+		if (wait != VK_SUCCESS) return wait;
+		d->prepared_pose = true;
+	}
+	return VK_SUCCESS;
+}
+
+int32_t
+vultra_direct_latch(struct vultra_direct *d, struct vultra_direct_pose eyes[2], uint32_t *flags)
+{
+	struct comp_compositor *c = d->c;
+	int32_t wait = vultra_direct_prepare_latch(d);
+	if (wait != VK_SUCCESS) return wait;
 	struct xrt_space_relation head;
 	struct xrt_pose local[2];
 	struct xrt_fov fovs[2];
 	const struct xrt_vec3 default_eye_relation = {0.063f, 0, 0};
-	if (!d->prepared_pose) {
-		comp_direct_prepare_latch(c->r);
-		d->prepared_pose = true;
-	}
 	d->sensor_sample_ns = 0;
 	d->tracker_packets = 0;
 	xrt_result_t ret = XRT_SUCCESS;

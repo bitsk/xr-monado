@@ -169,6 +169,10 @@ vultra_direct_xcb_window(struct vultra_direct *d, uint32_t *out_window);
 int32_t
 vultra_direct_begin(struct vultra_direct *d, struct vultra_direct_frame *frame);
 
+// Wait for this acquired frame's late pose latch, once, without sampling any pose.
+int32_t
+vultra_direct_prepare_latch(struct vultra_direct *d);
+
 // Report the head relation flags, including a stale/untracked pose. Eye transforms
 // are written only when the driver provides a valid tracked orientation.
 int32_t
