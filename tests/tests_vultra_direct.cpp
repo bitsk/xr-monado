@@ -163,15 +163,16 @@ TEST_CASE("Direct target retires submitted and acquired-only frames", "[.][needg
 			REQUIRE((flags & 17) == 17); // simulated HMD orientation valid and tracked
 			REQUIRE(eyes[0].position[0] < eyes[1].position[0]);
 			if (run % 2 && i == 11) break; // A scene error after acquire must permit immediate teardown.
-			VkClearValue clear{};
-			clear.color.float32[2] = clear.color.float32[3] = 1.0f;
+			VkClearValue clear[2]{};
+			clear[0].color.float32[2] = clear[0].color.float32[3] = 1.0f;
+			clear[1].depthStencil.depth = 1.0f;
 			VkRenderPassBeginInfo pass{};
 			pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 			pass.renderPass = gpu.render_pass;
 			pass.framebuffer = f.framebuffer;
 			pass.renderArea.extent = gpu.extent;
-			pass.clearValueCount = 1;
-			pass.pClearValues = &clear;
+			pass.clearValueCount = 2;
+			pass.pClearValues = clear;
 			vkCmdBeginRenderPass(f.cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
 			vkCmdEndRenderPass(f.cmd);
 			REQUIRE(vultra_direct_present(display.get(), 0, nullptr, 0, nullptr) == 0);
