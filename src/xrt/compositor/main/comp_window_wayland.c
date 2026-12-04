@@ -103,7 +103,7 @@ comp_window_wayland_create(struct comp_compositor *c)
 	struct comp_window_wayland *w = U_TYPED_CALLOC(struct comp_window_wayland);
 
 	// The display timing code hasn't been tested on Wayland and may be broken.
-	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING);
+	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_USE_DISPLAY_PHASE);
 
 	w->base.base.name = "wayland";
 	w->base.display = VK_NULL_HANDLE;

@@ -132,7 +132,7 @@ comp_window_xcb_create(struct comp_compositor *c)
 	 * The display timing code has been tested on XCB,
 	 * and is know to be broken when using VK_PRESENT_MODE_IMMEDIATE_KHR.
 	 */
-	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING);
+	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_USE_DISPLAY_PHASE);
 
 	w->base.base.name = "xcb";
 	w->base.display = VK_NULL_HANDLE;
@@ -146,6 +146,12 @@ comp_window_xcb_create(struct comp_compositor *c)
 	return &w->base.base;
 }
 
+uint32_t
+comp_window_xcb_id(struct comp_target *ct)
+{
+	return ((struct comp_window_xcb *)ct)->window;
+}
+
 static void
 comp_window_xcb_destroy(struct comp_target *ct)
 {
@@ -153,10 +159,10 @@ comp_window_xcb_destroy(struct comp_target *ct)
 
 	comp_target_swapchain_cleanup(&w_xcb->base);
 
-	xcb_destroy_window(w_xcb->connection, w_xcb->window);
+	if (w_xcb->window) xcb_destroy_window(w_xcb->connection, w_xcb->window);
 	xcb_disconnect(w_xcb->connection);
 
-	for (uint16_t i = 0; i > w_xcb->display_count; i++)
+	for (uint16_t i = 0; i < w_xcb->display_count; i++)
 		free(w_xcb->displays[i].name);
 
 	free(w_xcb->displays);

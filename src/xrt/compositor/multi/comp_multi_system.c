@@ -26,6 +26,7 @@
 #include "util/u_distortion_mesh.h"
 #include "util/u_thread_priority.h"
 
+#include "math/m_api.h"
 #include "multi/comp_multi_private.h"
 #include "multi/comp_multi_interface.h"
 
@@ -47,163 +48,22 @@
  *
  */
 
-static void
-do_projection_layer(struct xrt_compositor *xc, struct multi_compositor *mc, struct multi_layer_entry *layer, uint32_t i)
+static xrt_result_t
+submit_layer(struct xrt_compositor *xc, struct multi_layer_entry *layer)
 {
-	struct xrt_device *xdev = layer->xdev;
-
-	// Cast away
-	struct xrt_layer_data *data = (struct xrt_layer_data *)&layer->data;
-
-	// Do not need to copy the reference, but should verify the pointers for consistency
-	for (uint32_t j = 0; j < data->view_count; j++) {
-		if (layer->xscs[j] == NULL) {
-			U_LOG_E("Invalid swap chain for projection layer #%u!", i);
-			return;
-		}
+	struct xrt_layer_data *data = &layer->data;
+	struct xrt_device *dev = layer->xdev;
+	struct xrt_swapchain **sc = layer->xscs;
+	switch (data->type) {
+	case XRT_LAYER_PROJECTION: return xrt_comp_layer_projection(xc, dev, sc, data);
+	case XRT_LAYER_PROJECTION_DEPTH: return xrt_comp_layer_projection_depth(xc, dev, sc, sc + data->view_count, data);
+	case XRT_LAYER_QUAD: return xrt_comp_layer_quad(xc, dev, sc[0], data);
+	case XRT_LAYER_CUBE: return xrt_comp_layer_cube(xc, dev, sc[0], data);
+	case XRT_LAYER_CYLINDER: return xrt_comp_layer_cylinder(xc, dev, sc[0], data);
+	case XRT_LAYER_EQUIRECT1: return xrt_comp_layer_equirect1(xc, dev, sc[0], data);
+	case XRT_LAYER_EQUIRECT2: return xrt_comp_layer_equirect2(xc, dev, sc[0], data);
+	default: return XRT_ERROR_INVALID_ARGUMENT;
 	}
-
-	if (xdev == NULL) {
-		U_LOG_E("Invalid xdev for projection layer #%u!", i);
-		return;
-	}
-
-	xrt_comp_layer_projection(xc, xdev, layer->xscs, data);
-}
-
-static void
-do_projection_layer_depth(struct xrt_compositor *xc,
-                          struct multi_compositor *mc,
-                          struct multi_layer_entry *layer,
-                          uint32_t i)
-{
-	struct xrt_device *xdev = layer->xdev;
-
-	struct xrt_swapchain *xsc[XRT_MAX_VIEWS];
-	struct xrt_swapchain *d_xsc[XRT_MAX_VIEWS];
-	// Cast away
-	struct xrt_layer_data *data = (struct xrt_layer_data *)&layer->data;
-
-	for (uint32_t j = 0; j < data->view_count; j++) {
-		xsc[j] = layer->xscs[j];
-		d_xsc[j] = layer->xscs[j + data->view_count];
-
-		if (xsc[j] == NULL || d_xsc[j] == NULL) {
-			U_LOG_E("Invalid swap chain for projection layer #%u!", i);
-			return;
-		}
-	}
-
-	if (xdev == NULL) {
-		U_LOG_E("Invalid xdev for projection layer #%u!", i);
-		return;
-	}
-
-
-	xrt_comp_layer_projection_depth(xc, xdev, xsc, d_xsc, data);
-}
-
-static bool
-do_single(struct xrt_compositor *xc,
-          struct multi_compositor *mc,
-          struct multi_layer_entry *layer,
-          uint32_t i,
-          const char *name,
-          struct xrt_device **out_xdev,
-          struct xrt_swapchain **out_xcs,
-          struct xrt_layer_data **out_data)
-{
-	struct xrt_device *xdev = layer->xdev;
-	struct xrt_swapchain *xcs = layer->xscs[0];
-
-	if (xcs == NULL) {
-		U_LOG_E("Invalid swapchain for layer #%u '%s'!", i, name);
-		return false;
-	}
-
-	if (xdev == NULL) {
-		U_LOG_E("Invalid xdev for layer #%u '%s'!", i, name);
-		return false;
-	}
-
-	// Cast away
-	struct xrt_layer_data *data = (struct xrt_layer_data *)&layer->data;
-
-	*out_xdev = xdev;
-	*out_xcs = xcs;
-	*out_data = data;
-
-	return true;
-}
-
-static void
-do_quad_layer(struct xrt_compositor *xc, struct multi_compositor *mc, struct multi_layer_entry *layer, uint32_t i)
-{
-	struct xrt_device *xdev = NULL;
-	struct xrt_swapchain *xcs = NULL;
-	struct xrt_layer_data *data = NULL;
-
-	if (!do_single(xc, mc, layer, i, "quad", &xdev, &xcs, &data)) {
-		return;
-	}
-
-	xrt_comp_layer_quad(xc, xdev, xcs, data);
-}
-
-static void
-do_cube_layer(struct xrt_compositor *xc, struct multi_compositor *mc, struct multi_layer_entry *layer, uint32_t i)
-{
-	struct xrt_device *xdev = NULL;
-	struct xrt_swapchain *xcs = NULL;
-	struct xrt_layer_data *data = NULL;
-
-	if (!do_single(xc, mc, layer, i, "cube", &xdev, &xcs, &data)) {
-		return;
-	}
-
-	xrt_comp_layer_cube(xc, xdev, xcs, data);
-}
-
-static void
-do_cylinder_layer(struct xrt_compositor *xc, struct multi_compositor *mc, struct multi_layer_entry *layer, uint32_t i)
-{
-	struct xrt_device *xdev = NULL;
-	struct xrt_swapchain *xcs = NULL;
-	struct xrt_layer_data *data = NULL;
-
-	if (!do_single(xc, mc, layer, i, "cylinder", &xdev, &xcs, &data)) {
-		return;
-	}
-
-	xrt_comp_layer_cylinder(xc, xdev, xcs, data);
-}
-
-static void
-do_equirect1_layer(struct xrt_compositor *xc, struct multi_compositor *mc, struct multi_layer_entry *layer, uint32_t i)
-{
-	struct xrt_device *xdev = NULL;
-	struct xrt_swapchain *xcs = NULL;
-	struct xrt_layer_data *data = NULL;
-
-	if (!do_single(xc, mc, layer, i, "equirect1", &xdev, &xcs, &data)) {
-		return;
-	}
-
-	xrt_comp_layer_equirect1(xc, xdev, xcs, data);
-}
-
-static void
-do_equirect2_layer(struct xrt_compositor *xc, struct multi_compositor *mc, struct multi_layer_entry *layer, uint32_t i)
-{
-	struct xrt_device *xdev = NULL;
-	struct xrt_swapchain *xcs = NULL;
-	struct xrt_layer_data *data = NULL;
-
-	if (!do_single(xc, mc, layer, i, "equirect2", &xdev, &xcs, &data)) {
-		return;
-	}
-
-	xrt_comp_layer_equirect2(xc, xdev, xcs, data);
 }
 
 static int
@@ -249,8 +109,11 @@ find_active_blend_mode(struct multi_compositor **overlay_sorted_clients, size_t 
 	return XRT_BLEND_MODE_OPAQUE;
 }
 
-static void
-transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time_ns, int64_t system_frame_id)
+static xrt_result_t
+transfer_layers_locked(struct multi_system_compositor *msc,
+                       int64_t display_time_ns,
+                       int64_t system_frame_id,
+                       struct comp_layer_image_refs *refs, struct comp_multi_direct_layer *layers)
 {
 	COMP_TRACE_MARKER();
 
@@ -346,7 +209,11 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
 	    .display_time_ns = display_time_ns,
 	    .env_blend_mode = blend_mode,
 	};
-	xrt_comp_layer_begin(xc, &data);
+	xrt_result_t ret = xrt_comp_layer_begin(xc, &data);
+	if (ret != XRT_SUCCESS) {
+		return ret;
+	}
+	uint32_t layer_count = 0;
 
 	// Copy all active layers.
 	for (size_t k = 0; k < count; k++) {
@@ -356,18 +223,30 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
 		for (uint32_t i = 0; i < mc->delivered.layer_count; i++) {
 			struct multi_layer_entry *layer = &mc->delivered.layers[i];
 
-			switch (layer->data.type) {
-			case XRT_LAYER_PROJECTION: do_projection_layer(xc, mc, layer, i); break;
-			case XRT_LAYER_PROJECTION_DEPTH: do_projection_layer_depth(xc, mc, layer, i); break;
-			case XRT_LAYER_QUAD: do_quad_layer(xc, mc, layer, i); break;
-			case XRT_LAYER_CUBE: do_cube_layer(xc, mc, layer, i); break;
-			case XRT_LAYER_CYLINDER: do_cylinder_layer(xc, mc, layer, i); break;
-			case XRT_LAYER_EQUIRECT1: do_equirect1_layer(xc, mc, layer, i); break;
-			case XRT_LAYER_EQUIRECT2: do_equirect2_layer(xc, mc, layer, i); break;
-			default: U_LOG_E("Unhandled layer type '%i'!", layer->data.type); break;
+			if (++layer_count > XRT_MAX_LAYERS) {
+				return XRT_ERROR_INVALID_ARGUMENT;
+			}
+			// The client may discard its delivered frame as soon as this lock is dropped.
+			struct xrt_swapchain **depth = layer->data.type == XRT_LAYER_PROJECTION_DEPTH
+			                                    ? layer->xscs + layer->data.view_count
+			                                    : NULL;
+			ret = comp_layer_image_refs_add(refs, &layer->data, layer->xscs, depth);
+			if (ret != XRT_SUCCESS) {
+				return ret;
+			}
+			if (layers) {
+				layers[layer_count - 1] = (struct comp_multi_direct_layer){
+				    .session_id = mc->session_id,
+				    .opaque_base = !mc->xsi.is_overlay && mc->delivered.data.env_blend_mode == XRT_BLEND_MODE_OPAQUE,
+				};
+			}
+			ret = submit_layer(xc, layer);
+			if (ret != XRT_SUCCESS) {
+				return ret;
 			}
 		}
 	}
+	return XRT_SUCCESS;
 }
 
 static void
@@ -439,7 +318,7 @@ wait_frame(struct os_precise_sleeper *sleeper, struct xrt_compositor *xc, int64_
 	xrt_comp_mark_frame(xc, frame_id, XRT_COMPOSITOR_FRAME_POINT_WOKE, now_ns);
 }
 
-static void
+static xrt_result_t
 update_session_state_locked(struct multi_system_compositor *msc)
 {
 	struct xrt_compositor *xc = &msc->xcn->base;
@@ -462,21 +341,21 @@ update_session_state_locked(struct multi_system_compositor *msc)
 
 	switch (msc->sessions.state) {
 	case MULTI_SYSTEM_STATE_INIT_WARM_START:
-		// Produce at least one frame on init.
-		msc->sessions.state = MULTI_SYSTEM_STATE_STOPPING;
-		xrt_comp_begin_session(xc, &begin_session_info);
-		U_LOG_I("Doing warm start, %u active app session(s).", (uint32_t)msc->sessions.active_count);
-		break;
-
-	case MULTI_SYSTEM_STATE_STOPPED:
-		if (msc->sessions.active_count == 0) {
+	case MULTI_SYSTEM_STATE_STOPPED: {
+		bool warm_start = msc->sessions.state == MULTI_SYSTEM_STATE_INIT_WARM_START;
+		if (!warm_start && msc->sessions.active_count == 0) {
 			break;
 		}
-
-		msc->sessions.state = MULTI_SYSTEM_STATE_RUNNING;
-		xrt_comp_begin_session(xc, &begin_session_info);
-		U_LOG_I("Started native session, %u active app session(s).", (uint32_t)msc->sessions.active_count);
+		xrt_result_t ret = xrt_comp_begin_session(xc, &begin_session_info);
+		if (ret != XRT_SUCCESS) {
+			msc->sessions.state = MULTI_SYSTEM_STATE_STOPPED;
+			return ret;
+		}
+		msc->sessions.state = warm_start ? MULTI_SYSTEM_STATE_STOPPING : MULTI_SYSTEM_STATE_RUNNING;
+		U_LOG_I("%s native session, %u active app session(s).", warm_start ? "Warm-started" : "Started",
+		        (uint32_t)msc->sessions.active_count);
 		break;
+	}
 
 	case MULTI_SYSTEM_STATE_RUNNING:
 		if (msc->sessions.active_count > 0) {
@@ -507,6 +386,7 @@ update_session_state_locked(struct multi_system_compositor *msc)
 		msc->sessions.state = MULTI_SYSTEM_STATE_STOPPING;
 		assert(false);
 	}
+	return XRT_SUCCESS;
 }
 
 static int
@@ -521,6 +401,8 @@ multi_main_loop(struct multi_system_compositor *msc)
 	struct xrt_compositor *xc = &msc->xcn->base;
 
 	// For wait frame.
+	xrt_result_t ret = XRT_SUCCESS;
+	struct comp_layer_image_refs frame_images = {0};
 	struct os_precise_sleeper sleeper = {0};
 	os_precise_sleeper_init(&sleeper);
 
@@ -530,7 +412,11 @@ multi_main_loop(struct multi_system_compositor *msc)
 	while (os_thread_helper_is_running_locked(&msc->oth)) {
 
 		// Updates msc->sessions.active depending on active client sessions.
-		update_session_state_locked(msc);
+		ret = update_session_state_locked(msc);
+		if (ret != XRT_SUCCESS) {
+			U_LOG_E("Could not start native compositor session: %d", ret);
+			break;
+		}
 
 		if (msc->sessions.state == MULTI_SYSTEM_STATE_STOPPED) {
 			// Sleep and wait to be signaled.
@@ -550,13 +436,18 @@ multi_main_loop(struct multi_system_compositor *msc)
 		int64_t predicted_display_period_ns = 0;
 
 		// Get the information for the next frame.
-		xrt_comp_predict_frame(            //
+		ret = xrt_comp_predict_frame(      //
 		    xc,                            //
 		    &frame_id,                     //
 		    &wake_up_time_ns,              //
 		    &predicted_gpu_time_ns,        //
 		    &predicted_display_time_ns,    //
 		    &predicted_display_period_ns); //
+		if (ret != XRT_SUCCESS) {
+			U_LOG_E("Failed to predict the next compositor frame: %d", ret);
+			os_thread_helper_lock(&msc->oth);
+			break;
+		}
 
 		// Do this as soon as we have the new display time.
 		broadcast_timings_to_clients(msc, predicted_display_time_ns);
@@ -574,13 +465,24 @@ multi_main_loop(struct multi_system_compositor *msc)
 
 		// Make sure that the clients doesn't go away while we transfer layers.
 		os_mutex_lock(&msc->list_and_timing_lock);
-		transfer_layers_locked(msc, predicted_display_time_ns, frame_id);
+		ret = transfer_layers_locked(msc, predicted_display_time_ns, frame_id, &frame_images, NULL);
 		os_mutex_unlock(&msc->list_and_timing_lock);
 
-		xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
+		if (ret == XRT_SUCCESS) {
+			ret = xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
+		}
+		xrt_result_t release = comp_layer_image_refs_release(&frame_images);
+		if (release != XRT_SUCCESS) {
+			U_LOG_E("Cannot release transferred frame images: %d", release);
+			abort();
+		}
 
 		// Re-lock the thread for check in while statement.
 		os_thread_helper_lock(&msc->oth);
+		if (ret != XRT_SUCCESS) {
+			U_LOG_E("Failed to submit compositor frame %" PRIi64 ": %d", frame_id, ret);
+			break;
+		}
 	}
 
 	// Clean up the sessions state.
@@ -607,7 +509,7 @@ multi_main_loop(struct multi_system_compositor *msc)
 
 	os_precise_sleeper_deinit(&sleeper);
 
-	return 0;
+	return ret;
 }
 
 static void *
@@ -653,9 +555,7 @@ system_compositor_set_z_order(struct xrt_system_compositor *xsc, struct xrt_comp
 {
 	struct multi_system_compositor *msc = multi_system_compositor(xsc);
 	struct multi_compositor *mc = multi_compositor(xc);
-	(void)msc;
-
-	//! @todo Locking?
+	os_mutex_lock(&msc->list_and_timing_lock);
 	mc->state.z_order = z_order;
 	os_mutex_unlock(&msc->list_and_timing_lock);
 
@@ -772,6 +672,68 @@ system_compositor_get_view_config(struct xrt_system_compositor *xsc,
 	return msc->get_view_config_callback(msc->xcn, view_type, out_view_config);
 }
 
+xrt_result_t
+comp_multi_reserve_direct_projections(struct xrt_system_compositor *sys, struct xrt_compositor *client, uint32_t count)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(sys);
+	struct multi_compositor *mc = multi_compositor(client);
+	os_mutex_lock(&msc->list_and_timing_lock);
+	uint32_t reserved = count;
+	for (unsigned i = 0; i < ARRAY_SIZE(msc->clients); i++) {
+		const struct multi_compositor *other = msc->clients[i];
+		if (other && other != mc) {
+			// The older submitted frame can still be selected until its replacement is delivered.
+			uint32_t pending = MAX(other->scheduled.layer_count, other->delivered.layer_count);
+			reserved += MAX(pending, other->reserved_projections);
+		}
+	}
+	xrt_result_t ret = XRT_SUCCESS;
+	if (reserved > COMP_MULTI_DIRECT_PROJECTIONS) ret = XRT_ERROR_LAYER_LIMIT_EXCEEDED;
+	else mc->reserved_projections = count;
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return ret;
+}
+
+xrt_result_t
+comp_multi_exit_opaque_session(struct xrt_system_compositor *sys, uint64_t session)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(sys);
+	os_mutex_lock(&msc->list_and_timing_lock);
+	xrt_result_t ret = XRT_SUCCESS;
+	for (unsigned i = 0; i < ARRAY_SIZE(msc->clients); i++) {
+		struct multi_compositor *mc = msc->clients[i];
+		if (mc && mc->session_id == session && !mc->xsi.is_overlay && mc->state.visible &&
+		    mc->state.session_active && mc->delivered.active &&
+		    mc->delivered.data.env_blend_mode == XRT_BLEND_MODE_OPAQUE) {
+			union xrt_session_event event = {.type = XRT_SESSION_EVENT_REQUEST_EXIT};
+			ret = xrt_session_event_sink_push(mc->xses, &event);
+			break;
+		}
+	}
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return ret;
+}
+
+void
+comp_multi_direct_timing(struct xrt_system_compositor *system, int64_t display_ns, int64_t period_ns)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(system);
+	broadcast_timings_to_clients(msc, display_ns);
+	broadcast_timings_to_pacers(msc, display_ns, period_ns, display_ns - os_monotonic_get_ns());
+}
+
+xrt_result_t
+comp_multi_display_frame(struct xrt_system_compositor *system, int64_t id, int64_t display_ns,
+                         int64_t period_ns, struct comp_layer_image_refs *refs, struct comp_multi_direct_layer *layers)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(system);
+	comp_multi_direct_timing(system, display_ns, period_ns);
+	os_mutex_lock(&msc->list_and_timing_lock);
+	xrt_result_t ret = transfer_layers_locked(msc, display_ns, id, refs, layers);
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return ret;
+}
+
 static void
 system_compositor_destroy(struct xrt_system_compositor *xsc)
 {
@@ -820,7 +782,7 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
                                     struct u_pacing_app_factory *upaf,
                                     comp_multi_view_config_callback_func_t get_view_config_callback,
                                     const struct xrt_system_compositor_info *xsci,
-                                    bool do_warm_start,
+                                    enum comp_multi_clock clock, bool do_warm_start,
                                     struct xrt_system_compositor **out_xsysc)
 {
 	struct multi_system_compositor *msc = U_TYPED_CALLOC(struct multi_system_compositor);
@@ -855,7 +817,7 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 		return XRT_ERROR_THREADING_INIT_FAILURE;
 	}
 
-	os_thread_helper_start(&msc->oth, thread_func, msc);
+	if (clock == COMP_MULTI_RENDER_THREAD) os_thread_helper_start(&msc->oth, thread_func, msc);
 
 	*out_xsysc = &msc->base;
 

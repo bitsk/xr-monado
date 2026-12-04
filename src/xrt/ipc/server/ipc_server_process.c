@@ -168,13 +168,13 @@ teardown_all(struct ipc_server *s)
 {
 	u_var_remove_root(s);
 
-	xrt_syscomp_destroy(&s->xsysc);
-
-	xrt_space_overseer_destroy(&s->xso);
-	xrt_system_devices_destroy(&s->xsysd);
-	xrt_system_destroy(&s->xsys);
-
-	xrt_instance_destroy(&s->xinst);
+	if (!s->display_owner) {
+		xrt_syscomp_destroy(&s->xsysc);
+		xrt_space_overseer_destroy(&s->xso);
+		xrt_system_devices_destroy(&s->xsysd);
+		xrt_system_destroy(&s->xsys);
+		xrt_instance_destroy(&s->xinst);
+	}
 
 	ipc_server_mainloop_deinit(&s->ml);
 
@@ -311,6 +311,9 @@ init_all(struct ipc_server *s,
 
 	// First order of business set the log level.
 	s->log_level = log_level;
+#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+	s->ml.listen_socket = s->ml.epoll_fd = -1;
+#endif
 
 	// Store callbacks and data
 	s->callbacks = callbacks;
@@ -334,7 +337,7 @@ init_all(struct ipc_server *s,
 	// Yes we should be running.
 	s->running = true;
 	s->exit_on_disconnect = exit_on_disconnect;
-	s->exit_when_idle = debug_get_bool_option_exit_when_idle();
+	s->exit_when_idle = !s->display_owner && debug_get_bool_option_exit_when_idle();
 	s->last_client_disconnect_ns = 0;
 	uint64_t delay_ms = debug_get_num_option_exit_when_idle_delay_ms();
 	s->exit_when_idle_delay_ns = delay_ms * U_TIME_1MS_IN_NS;
@@ -350,10 +353,16 @@ init_all(struct ipc_server *s,
 	 */
 	srand((unsigned int)(os_monotonic_get_ns() / U_TIME_1MS_IN_NS));
 
-	xret = xrt_instance_create(NULL, &s->xinst);
-	IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create", error);
-
-	ret = ipc_server_mainloop_init(&s->ml, s->no_stdin);
+#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+	if (s->display_owner) {
+		ret = ipc_server_mainloop_open_display_owner(&s->ml);
+	} else
+#endif
+	{
+		xret = xrt_instance_create(NULL, &s->xinst);
+		IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create", error);
+		ret = ipc_server_mainloop_init(&s->ml, s->no_stdin);
+	}
 	if (ret < 0) {
 		xret = XRT_ERROR_IPC_MAINLOOP_FAILED_TO_INIT;
 	}
@@ -435,7 +444,7 @@ handle_focused_client_events(volatile struct ipc_client_state *ics, int active_i
 
 	// Set visibility/focus to false on all applications.
 	bool focused = false;
-	bool visible = false;
+	bool visible = ics->server->display_owner && ics->client_state.session_active;
 
 	// Set visible + focused if we are the primary application
 	if (ics->server_thread_index == active_id) {
@@ -833,19 +842,11 @@ ipc_server_handle_client_connected(struct ipc_server *vs, xrt_ipc_handle_t ipc_h
 
 	os_mutex_lock(&vs->global_state.lock);
 
-	// Increment the connected client counter
-	vs->global_state.connected_client_count++;
-
-	// A client connected, so we're no longer in a delayed exit state
-	// (The delay thread will still check the client count before exiting)
-	vs->last_client_disconnect_ns = 0;
-
-	// find the next free thread in our array (server_thread_index is -1)
-	// and have it handle this connection
+	// An exiting thread publishes STOPPING only after its last use of the lock.
 	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
-		volatile struct ipc_client_state *_cs = &vs->threads[i].ics;
-		if (_cs->server_thread_index < 0) {
-			ics = _cs;
+		struct ipc_thread *thread = &vs->threads[i];
+		if (thread->state == IPC_THREAD_READY || thread->state == IPC_THREAD_STOPPING) {
+			ics = &thread->ics;
 			cs_index = i;
 			break;
 		}
@@ -861,17 +862,6 @@ ipc_server_handle_client_connected(struct ipc_server *vs, xrt_ipc_handle_t ipc_h
 	}
 
 	struct ipc_thread *it = &vs->threads[cs_index];
-	if (it->state != IPC_THREAD_READY && it->state != IPC_THREAD_STOPPING) {
-		// we should not get here
-		xrt_ipc_handle_close(ipc_handle);
-
-		// Unlock when we are done.
-		os_mutex_unlock(&vs->global_state.lock);
-
-		U_LOG_E("Client state management error!");
-		return;
-	}
-
 	if (it->state != IPC_THREAD_READY) {
 		os_thread_join(&it->thread);
 		os_thread_destroy(&it->thread);
@@ -899,16 +889,20 @@ ipc_server_handle_client_connected(struct ipc_server *vs, xrt_ipc_handle_t ipc_h
 	ics->plane_detection_xdev = NULL;
 
 	xrt_result_t xret = init_shm_and_instance_state(vs, ics);
-	if (xret != XRT_SUCCESS) {
-
-		// Unlock when we are done.
+	if (xret != XRT_SUCCESS || os_thread_start(&it->thread, ipc_server_client_thread, (void *)ics) != 0) {
+		if (xret == XRT_SUCCESS) {
+			ipc_shmem_destroy((xrt_shmem_handle_t *)&ics->ism_handle, (void **)&vs->isms[cs_index],
+			                  sizeof(struct ipc_shared_memory));
+		}
+		ipc_message_channel_close((struct ipc_message_channel *)&ics->imc);
+		ics->server_thread_index = -1;
+		it->state = IPC_THREAD_READY;
 		os_mutex_unlock(&vs->global_state.lock);
-
-		U_LOG_E("Failed to allocate shared memory!");
+		U_LOG_E("Could not initialize IPC client shared memory or thread");
 		return;
 	}
-
-	os_thread_start(&it->thread, ipc_server_client_thread, (void *)ics);
+	vs->global_state.connected_client_count++;
+	vs->last_client_disconnect_ns = 0;
 
 	// Unlock when we are done.
 	os_mutex_unlock(&vs->global_state.lock);
@@ -1043,6 +1037,67 @@ client_disconnected(struct ipc_server *s, uint32_t client_id, void *data)
 {
 	IPC_INFO(s, "Client %u disconnected", client_id);
 }
+
+#if defined(XRT_OS_LINUX)
+#include <sys/socket.h>
+
+xrt_result_t
+ipc_server_open_display_owner(struct xrt_instance *instance, struct xrt_system *system,
+                              struct xrt_system_devices *devices, struct xrt_space_overseer *spaces,
+                              struct xrt_system_compositor *compositor,
+                              xrt_result_t (*reserve)(struct xrt_system_compositor *, struct xrt_compositor *, uint32_t),
+                              struct ipc_server **out_server)
+{
+	static const struct ipc_server_callbacks callbacks = {
+	    .client_connected = client_connected, .client_disconnected = client_disconnected,
+	};
+	struct ipc_server *s = U_TYPED_CALLOC(struct ipc_server);
+	if (!s) return XRT_ERROR_ALLOCATION;
+	s->display_owner = true;
+	s->reserve_projections = reserve;
+	s->xinst = instance;
+	s->xsys = system;
+	s->xsysd = devices;
+	s->xso = spaces;
+	s->xsysc = compositor;
+	xrt_result_t ret = init_all(s, debug_get_log_option_ipc_log(), &callbacks, NULL, false);
+	if (ret != XRT_SUCCESS) {
+		free(s);
+		return ret;
+	}
+	*out_server = s;
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_poll_display_owner(struct ipc_server *s)
+{
+	ipc_server_mainloop_poll(s, &s->ml);
+	return s->running ? XRT_SUCCESS : XRT_ERROR_IPC_FAILURE;
+}
+
+void
+ipc_server_close_display_owner(struct ipc_server *s)
+{
+	bool started[IPC_MAX_CLIENTS];
+	os_mutex_lock(&s->global_state.lock);
+	s->running = false;
+	for (size_t i = 0; i < ARRAY_SIZE(s->threads); i++) {
+		const struct ipc_thread *t = &s->threads[i];
+		started[i] = t->state != IPC_THREAD_READY;
+		if (t->ics.server_thread_index >= 0 && t->ics.imc.ipc_handle >= 0)
+			shutdown(t->ics.imc.ipc_handle, SHUT_RDWR);
+	}
+	os_mutex_unlock(&s->global_state.lock);
+	for (size_t i = 0; i < ARRAY_SIZE(s->threads); i++) {
+		if (!started[i]) continue;
+		os_thread_join(&s->threads[i].thread);
+		os_thread_destroy(&s->threads[i].thread);
+	}
+	teardown_all(s);
+	free(s);
+}
+#endif
 
 int
 ipc_server_main(int argc, char **argv, const struct ipc_server_main_info *ismi)

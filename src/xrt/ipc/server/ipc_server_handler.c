@@ -23,6 +23,14 @@
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_results.h"
+#include <stddef.h>
+
+// IPC peers exchange this record verbatim, including clients built for 32-bit ABIs.
+_Static_assert(offsetof(struct xrt_compositor_info, requires_external_frame_sync) == 4, "sync capability offset");
+_Static_assert(offsetof(struct xrt_compositor_info, formats) == 8, "wire formats offset");
+_Static_assert(offsetof(struct xrt_compositor_info, max_texture_size) == 8 + 8 * XRT_MAX_SWAPCHAIN_FORMATS,
+               "wire texture limit offset");
+_Static_assert(sizeof(struct xrt_compositor_info) == 16 + 8 * XRT_MAX_SWAPCHAIN_FORMATS, "wire compositor info size");
 
 #ifdef XRT_GRAPHICS_SYNC_HANDLE_IS_FD
 #include <unistd.h>
@@ -1173,293 +1181,100 @@ ipc_handle_compositor_set_performance_level(volatile struct ipc_client_state *ic
 	return xrt_comp_set_performance_level(ics->xc, domain, level);
 }
 
-static bool
-_update_projection_layer(struct xrt_compositor *xc,
-                         volatile struct ipc_client_state *ics,
-                         volatile struct ipc_layer_entry *layer,
-                         uint32_t i)
+static xrt_result_t
+submit_slot_layers(volatile struct ipc_client_state *ics, struct ipc_layer_slot *slot)
 {
-	// xdev
-	uint32_t device_id = layer->xdev_id;
-	struct xrt_device *xdev = NULL;
-	GET_XDEV_OR_RETURN(ics, device_id, xdev);
-
-	if (xdev == NULL) {
-		U_LOG_E("Invalid xdev for projection layer!");
-		return false;
+	struct xrt_compositor *xc = ics->xc;
+	if (slot->layer_count > ARRAY_SIZE(slot->layers)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	xrt_result_t ret = xrt_comp_layer_begin(xc, &slot->data);
+	if (ret != XRT_SUCCESS) {
+		return ret;
 	}
 
-	uint32_t view_count = xdev->hmd->view_count;
-
-	struct xrt_swapchain *xcs[XRT_MAX_VIEWS];
-	for (uint32_t k = 0; k < view_count; k++) {
-		const uint32_t xsci = layer->swapchain_ids[k];
-		xcs[k] = ics->xscs[xsci];
-		if (xcs[k] == NULL) {
-			U_LOG_E("Invalid swap chain for projection layer!");
-			return false;
+	for (uint32_t i = 0; i < slot->layer_count; ++i) {
+		struct ipc_layer_entry *layer = &slot->layers[i];
+		struct xrt_layer_data *data = &layer->data;
+		if (ics->server->reserve_projections) {
+			const unsigned supported = XRT_LAYER_COMPOSITION_CORRECT_CHROMATIC_ABERRATION_BIT |
+			                           XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+			                           XRT_LAYER_COMPOSITION_UNPREMULTIPLIED_ALPHA_BIT |
+			                           XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT;
+			if ((data->type != XRT_LAYER_PROJECTION && data->type != XRT_LAYER_PROJECTION_DEPTH) ||
+			    data->view_count != 2 || (data->flags & ~supported)) {
+				ret = XRT_ERROR_FEATURE_NOT_SUPPORTED;
+				break;
+			}
 		}
-	}
-
-
-	// Cast away volatile.
-	struct xrt_layer_data *data = (struct xrt_layer_data *)&layer->data;
-
-	xrt_comp_layer_projection(xc, xdev, xcs, data);
-
-	return true;
-}
-
-static bool
-_update_projection_layer_depth(struct xrt_compositor *xc,
-                               volatile struct ipc_client_state *ics,
-                               volatile struct ipc_layer_entry *layer,
-                               uint32_t i)
-{
-	// xdev
-	uint32_t xdevi = layer->xdev_id;
-
-	// Cast away volatile.
-	struct xrt_layer_data *data = (struct xrt_layer_data *)&layer->data;
-
-	struct xrt_device *xdev = NULL;
-	GET_XDEV_OR_RETURN(ics, xdevi, xdev);
-	if (xdev == NULL) {
-		U_LOG_E("Invalid xdev for projection layer #%u!", i);
-		return false;
-	}
-
-	struct xrt_swapchain *xcs[XRT_MAX_VIEWS];
-	struct xrt_swapchain *d_xcs[XRT_MAX_VIEWS];
-
-	for (uint32_t j = 0; j < data->view_count; j++) {
-		int xsci = layer->swapchain_ids[j];
-		int d_xsci = layer->swapchain_ids[j + data->view_count];
-
-		xcs[j] = ics->xscs[xsci];
-		d_xcs[j] = ics->xscs[d_xsci];
-		if (xcs[j] == NULL || d_xcs[j] == NULL) {
-			U_LOG_E("Invalid swap chain for projection layer #%u!", i);
-			return false;
+		struct xrt_device *dev = NULL;
+		ret = ipc_server_objects_get_xdev_and_validate(ics, layer->xdev_id, &dev);
+		if (ret != XRT_SUCCESS) {
+			break;
 		}
-	}
-
-	xrt_comp_layer_projection_depth(xc, xdev, xcs, d_xcs, data);
-
-	return true;
-}
-
-static bool
-do_single(struct xrt_compositor *xc,
-          volatile struct ipc_client_state *ics,
-          volatile struct ipc_layer_entry *layer,
-          uint32_t i,
-          const char *name,
-          struct xrt_device **out_xdev,
-          struct xrt_swapchain **out_xcs,
-          struct xrt_layer_data **out_data)
-{
-	uint32_t device_id = layer->xdev_id;
-	uint32_t sci = layer->swapchain_ids[0];
-
-	struct xrt_device *xdev = NULL;
-	GET_XDEV_OR_RETURN(ics, device_id, xdev);
-	struct xrt_swapchain *xcs = ics->xscs[sci];
-
-	if (xcs == NULL) {
-		U_LOG_E("Invalid swapchain for layer #%u, '%s'!", i, name);
-		return false;
-	}
-
-	if (xdev == NULL) {
-		U_LOG_E("Invalid xdev for layer #%u, '%s'!", i, name);
-		return false;
-	}
-
-	// Cast away volatile.
-	struct xrt_layer_data *data = (struct xrt_layer_data *)&layer->data;
-
-	*out_xdev = xdev;
-	*out_xcs = xcs;
-	*out_data = data;
-
-	return true;
-}
-
-static bool
-_update_quad_layer(struct xrt_compositor *xc,
-                   volatile struct ipc_client_state *ics,
-                   volatile struct ipc_layer_entry *layer,
-                   uint32_t i)
-{
-	struct xrt_device *xdev;
-	struct xrt_swapchain *xcs;
-	struct xrt_layer_data *data;
-
-	if (!do_single(xc, ics, layer, i, "quad", &xdev, &xcs, &data)) {
-		return false;
-	}
-
-	xrt_comp_layer_quad(xc, xdev, xcs, data);
-
-	return true;
-}
-
-static bool
-_update_cube_layer(struct xrt_compositor *xc,
-                   volatile struct ipc_client_state *ics,
-                   volatile struct ipc_layer_entry *layer,
-                   uint32_t i)
-{
-	struct xrt_device *xdev;
-	struct xrt_swapchain *xcs;
-	struct xrt_layer_data *data;
-
-	if (!do_single(xc, ics, layer, i, "cube", &xdev, &xcs, &data)) {
-		return false;
-	}
-
-	xrt_comp_layer_cube(xc, xdev, xcs, data);
-
-	return true;
-}
-
-static bool
-_update_cylinder_layer(struct xrt_compositor *xc,
-                       volatile struct ipc_client_state *ics,
-                       volatile struct ipc_layer_entry *layer,
-                       uint32_t i)
-{
-	struct xrt_device *xdev;
-	struct xrt_swapchain *xcs;
-	struct xrt_layer_data *data;
-
-	if (!do_single(xc, ics, layer, i, "cylinder", &xdev, &xcs, &data)) {
-		return false;
-	}
-
-	xrt_comp_layer_cylinder(xc, xdev, xcs, data);
-
-	return true;
-}
-
-static bool
-_update_equirect1_layer(struct xrt_compositor *xc,
-                        volatile struct ipc_client_state *ics,
-                        volatile struct ipc_layer_entry *layer,
-                        uint32_t i)
-{
-	struct xrt_device *xdev;
-	struct xrt_swapchain *xcs;
-	struct xrt_layer_data *data;
-
-	if (!do_single(xc, ics, layer, i, "equirect1", &xdev, &xcs, &data)) {
-		return false;
-	}
-
-	xrt_comp_layer_equirect1(xc, xdev, xcs, data);
-
-	return true;
-}
-
-static bool
-_update_equirect2_layer(struct xrt_compositor *xc,
-                        volatile struct ipc_client_state *ics,
-                        volatile struct ipc_layer_entry *layer,
-                        uint32_t i)
-{
-	struct xrt_device *xdev;
-	struct xrt_swapchain *xcs;
-	struct xrt_layer_data *data;
-
-	if (!do_single(xc, ics, layer, i, "equirect2", &xdev, &xcs, &data)) {
-		return false;
-	}
-
-	xrt_comp_layer_equirect2(xc, xdev, xcs, data);
-
-	return true;
-}
-
-static bool
-_update_passthrough_layer(struct xrt_compositor *xc,
-                          volatile struct ipc_client_state *ics,
-                          volatile struct ipc_layer_entry *layer,
-                          uint32_t i)
-{
-	// xdev
-	uint32_t xdevi = layer->xdev_id;
-
-	struct xrt_device *xdev = NULL;
-	GET_XDEV_OR_RETURN(ics, xdevi, xdev);
-
-	if (xdev == NULL) {
-		U_LOG_E("Invalid xdev for passthrough layer #%u!", i);
-		return false;
-	}
-
-	// Cast away volatile.
-	struct xrt_layer_data *data = (struct xrt_layer_data *)&layer->data;
-
-	xrt_comp_layer_passthrough(xc, xdev, data);
-
-	return true;
-}
-
-static bool
-_update_layers(volatile struct ipc_client_state *ics, struct xrt_compositor *xc, struct ipc_layer_slot *slot)
-{
-	IPC_TRACE_MARKER();
-
-	for (uint32_t i = 0; i < slot->layer_count; i++) {
-		volatile struct ipc_layer_entry *layer = &slot->layers[i];
-
-		switch (layer->data.type) {
+		uint32_t count = 0;
+		switch (data->type) {
 		case XRT_LAYER_PROJECTION:
-			if (!_update_projection_layer(xc, ics, layer, i)) {
-				return false;
-			}
-			break;
 		case XRT_LAYER_PROJECTION_DEPTH:
-			if (!_update_projection_layer_depth(xc, ics, layer, i)) {
-				return false;
+			if (data->view_count == 0 || data->view_count > XRT_MAX_VIEWS) {
+				ret = XRT_ERROR_INVALID_ARGUMENT;
+			} else {
+				count = data->view_count * (data->type == XRT_LAYER_PROJECTION_DEPTH ? 2 : 1);
 			}
 			break;
+		case XRT_LAYER_PASSTHROUGH: break;
 		case XRT_LAYER_QUAD:
-			if (!_update_quad_layer(xc, ics, layer, i)) {
-				return false;
-			}
-			break;
 		case XRT_LAYER_CUBE:
-			if (!_update_cube_layer(xc, ics, layer, i)) {
-				return false;
-			}
-			break;
 		case XRT_LAYER_CYLINDER:
-			if (!_update_cylinder_layer(xc, ics, layer, i)) {
-				return false;
-			}
-			break;
 		case XRT_LAYER_EQUIRECT1:
-			if (!_update_equirect1_layer(xc, ics, layer, i)) {
-				return false;
+		case XRT_LAYER_EQUIRECT2: count = 1; break;
+		default: ret = XRT_ERROR_INVALID_ARGUMENT; break;
+		}
+		struct xrt_swapchain *sc[2 * XRT_MAX_VIEWS];
+		for (uint32_t j = 0; j < count; ++j) {
+			uint32_t id = layer->swapchain_ids[j];
+			if (id >= ARRAY_SIZE(ics->xscs) || ics->xscs[id] == NULL) {
+				ret = XRT_ERROR_INVALID_ARGUMENT;
+				break;
 			}
-			break;
-		case XRT_LAYER_EQUIRECT2:
-			if (!_update_equirect2_layer(xc, ics, layer, i)) {
-				return false;
+			if (data->type == XRT_LAYER_PROJECTION || data->type == XRT_LAYER_PROJECTION_DEPTH) {
+				const struct xrt_sub_image *sub = data->type == XRT_LAYER_PROJECTION ? &data->proj.v[j].sub :
+				    j < data->view_count ? &data->depth.v[j].sub : &data->depth.d[j - data->view_count].sub;
+				if (sub->array_index >= ics->swapchain_data[id].array_size) {
+					ret = XRT_ERROR_INVALID_ARGUMENT;
+					break;
+				}
 			}
+			sc[j] = ics->xscs[id];
+		}
+		if (ret != XRT_SUCCESS) {
 			break;
+		}
+		switch (data->type) {
+		case XRT_LAYER_PROJECTION: ret = xrt_comp_layer_projection(xc, dev, sc, data); break;
+		case XRT_LAYER_PROJECTION_DEPTH:
+			ret = xrt_comp_layer_projection_depth(xc, dev, sc, sc + data->view_count, data);
+			break;
+		case XRT_LAYER_QUAD: ret = xrt_comp_layer_quad(xc, dev, sc[0], data); break;
+		case XRT_LAYER_CUBE: ret = xrt_comp_layer_cube(xc, dev, sc[0], data); break;
+		case XRT_LAYER_CYLINDER: ret = xrt_comp_layer_cylinder(xc, dev, sc[0], data); break;
+		case XRT_LAYER_EQUIRECT1: ret = xrt_comp_layer_equirect1(xc, dev, sc[0], data); break;
+		case XRT_LAYER_EQUIRECT2: ret = xrt_comp_layer_equirect2(xc, dev, sc[0], data); break;
 		case XRT_LAYER_PASSTHROUGH:
-			if (!_update_passthrough_layer(xc, ics, layer, i)) {
-				return false;
-			}
+			ret = xc->layer_passthrough == NULL ? XRT_ERROR_NOT_IMPLEMENTED : xrt_comp_layer_passthrough(xc, dev, data);
 			break;
-		default: U_LOG_E("Unhandled layer type '%i'!", layer->data.type); break;
+		}
+		if (ret != XRT_SUCCESS) {
+			break;
 		}
 	}
-
-	return true;
+	if (ret == XRT_SUCCESS && ics->server->reserve_projections)
+		ret = ics->server->reserve_projections(ics->server->xsysc, xc, slot->layer_count);
+	if (ret != XRT_SUCCESS) {
+		xrt_result_t discard = xrt_comp_discard_frame(xc, slot->data.frame_id);
+		return discard == XRT_SUCCESS ? ret : discard;
+	}
+	return XRT_SUCCESS;
 }
 
 xrt_result_t
@@ -1476,7 +1291,6 @@ ipc_handle_compositor_layer_sync(volatile struct ipc_client_state *ics,
 	}
 
 	struct ipc_shared_memory *ism = get_ism(ics);
-	struct ipc_layer_slot *slot = &ism->slots[slot_id];
 	xrt_graphics_sync_handle_t sync_handle = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
 
 	// If we have one or more save the first handle.
@@ -1492,18 +1306,30 @@ ipc_handle_compositor_layer_sync(volatile struct ipc_client_state *ics,
 	}
 
 	// Copy current slot data.
-	struct ipc_layer_slot copy = *slot;
+	if (slot_id >= ARRAY_SIZE(ism->slots)) {
+		u_graphics_sync_unref(&sync_handle);
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	struct ipc_layer_slot copy = ism->slots[slot_id];
+	if (ics->xc->info.requires_external_frame_sync && copy.layer_count && !xrt_graphics_sync_handle_is_valid(sync_handle)) {
+		IPC_ERROR(ics->server, "A nonempty direct projection requires a native fence or a timeline point");
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
 
 
 	/*
 	 * Transfer data to underlying compositor.
 	 */
 
-	xrt_comp_layer_begin(ics->xc, &copy.data);
-
-	_update_layers(ics, ics->xc, &copy);
-
-	xrt_comp_layer_commit(ics->xc, sync_handle);
+	xrt_result_t ret = submit_slot_layers(ics, &copy);
+	if (ret != XRT_SUCCESS) {
+		u_graphics_sync_unref(&sync_handle);
+		return ret;
+	}
+	ret = xrt_comp_layer_commit(ics->xc, sync_handle);
+	if (ret != XRT_SUCCESS) {
+		return ret;
+	}
 
 
 	/*
@@ -1544,6 +1370,9 @@ ipc_handle_compositor_layer_sync_with_semaphore(volatile struct ipc_client_state
 	struct xrt_compositor_semaphore *xcsem = ics->xcsems[semaphore_id];
 
 	struct ipc_shared_memory *ism = get_ism(ics);
+	if (slot_id >= ARRAY_SIZE(ism->slots)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
 	struct ipc_layer_slot *slot = &ism->slots[slot_id];
 
 	// Copy current slot data.
@@ -1555,11 +1384,14 @@ ipc_handle_compositor_layer_sync_with_semaphore(volatile struct ipc_client_state
 	 * Transfer data to underlying compositor.
 	 */
 
-	xrt_comp_layer_begin(ics->xc, &copy.data);
-
-	_update_layers(ics, ics->xc, &copy);
-
-	xrt_comp_layer_commit_with_semaphore(ics->xc, xcsem, semaphore_value);
+	xrt_result_t ret = submit_slot_layers(ics, &copy);
+	if (ret != XRT_SUCCESS) {
+		return ret;
+	}
+	ret = xrt_comp_layer_commit_with_semaphore(ics->xc, xcsem, semaphore_value);
+	if (ret != XRT_SUCCESS) {
+		return ret;
+	}
 
 
 	/*

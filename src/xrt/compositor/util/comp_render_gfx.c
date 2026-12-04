@@ -498,6 +498,7 @@ crg_clear_output(struct render_gfx *render, const struct comp_render_dispatch_da
 {
 	render_gfx_begin_target(     //
 	    render,                  //
+	    "clear",
 	    d->target.gfx.rtr,       //
 	    &background_color_idle); //
 
@@ -511,7 +512,7 @@ crg_clear_output(struct render_gfx *render, const struct comp_render_dispatch_da
  */
 
 /// Used in both fast-path and layer-squashed routes
-static void
+static VkResult
 crg_distortion_common(struct render_gfx *render,
                       bool do_timewarp,
                       const struct gfx_mesh_data *md,
@@ -543,7 +544,9 @@ crg_distortion_common(struct render_gfx *render,
 			    &md->views[i].src_pose,                //
 			    &md->views[i].src_fov,                 //
 			    &d->views[i].world_pose_scanout_begin, //
-			    &data.transform);                      //
+			    &data.transform_scanout_begin);        //
+			render_calc_time_warp_matrix(&md->views[i].src_pose, &md->views[i].src_fov,
+			                             &d->views[i].world_pose_scanout_end, &data.transform_scanout_end);
 		}
 
 		ret = render_gfx_mesh_alloc_and_write( //
@@ -552,7 +555,7 @@ crg_distortion_common(struct render_gfx *render,
 		    md->views[i].src_sampler,          //
 		    md->views[i].src_image_view,       //
 		    &ms.descriptor_sets[i]);           //
-		VK_CHK_WITH_GOTO(ret, "render_gfx_mesh_alloc", err_no_memory);
+		VK_CHK_AND_RET(ret, "render_gfx_mesh_alloc");
 
 		VK_NAME_DESCRIPTOR_SET(vk, ms.descriptor_sets[i], "render_gfx mesh descriptor sets");
 	}
@@ -564,6 +567,7 @@ crg_distortion_common(struct render_gfx *render,
 
 	render_gfx_begin_target(       //
 	    render,                    //
+	    d->fast_path ? "mesh_projection" : "mesh_after_layers",
 	    d->target.gfx.rtr,         //
 	    &background_color_active); //
 
@@ -587,15 +591,11 @@ crg_distortion_common(struct render_gfx *render,
 
 	render_gfx_end_target(render);
 
-	return;
-
-err_no_memory:
-	// Allocator reset at end of frame, nothing to clean up.
-	VK_ERROR(vk, "Could not allocate all UBOs for frame, that's really strange and shouldn't happen!");
+	return VK_SUCCESS;
 }
 
 /// For use after squashing layers
-static void
+static VkResult
 crg_distortion_after_squash(struct render_gfx *render, const struct comp_render_dispatch_data *d)
 {
 
@@ -619,16 +619,15 @@ crg_distortion_after_squash(struct render_gfx *render, const struct comp_render_
 		    src_image_view);       //
 	}
 
-	// We are passing in the same old and new poses.
-	crg_distortion_common( //
+	return crg_distortion_common( //
 	    render,            //
-	    false,             // do_timewarp
+	    d->do_timewarp,    // do_timewarp
 	    &md,               //
 	    d);                //
 }
 
 /// Fast path
-static void
+static VkResult
 crg_distortion_fast_path(struct render_gfx *render,
                          const struct comp_render_dispatch_data *d,
                          const struct comp_layer *layer,
@@ -668,7 +667,7 @@ crg_distortion_fast_path(struct render_gfx *render,
 		    src_image_view);       // src_image_view
 	}
 
-	crg_distortion_common( //
+	return crg_distortion_common( //
 	    render,            //
 	    d->do_timewarp,    //
 	    &md,               //
@@ -682,7 +681,7 @@ crg_distortion_fast_path(struct render_gfx *render,
  *
  */
 
-void
+VkResult
 comp_render_gfx_layers(struct render_gfx *render,
                        const struct comp_layer *layers,
                        uint32_t layer_count,
@@ -768,7 +767,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
 				    state);                //
-				VK_CHK_WITH_GOTO(ret, "do_cylinder_layer", err_layer);
+				VK_CHK_AND_RET(ret, "do_cylinder_layer");
 				break;
 			case XRT_LAYER_EQUIRECT2:
 				ret = do_equirect2_layer(  //
@@ -778,7 +777,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
 				    state);                //
-				VK_CHK_WITH_GOTO(ret, "do_equirect2_layer", err_layer);
+				VK_CHK_AND_RET(ret, "do_equirect2_layer");
 				break;
 			case XRT_LAYER_PROJECTION:
 			case XRT_LAYER_PROJECTION_DEPTH:
@@ -789,7 +788,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
 				    state);                //
-				VK_CHK_WITH_GOTO(ret, "do_projection_layer", err_layer);
+				VK_CHK_AND_RET(ret, "do_projection_layer");
 				break;
 			case XRT_LAYER_QUAD:
 				ret = do_quad_layer(       //
@@ -799,9 +798,11 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
 				    state);                //
-				VK_CHK_WITH_GOTO(ret, "do_quad_layer", err_layer);
+				VK_CHK_AND_RET(ret, "do_quad_layer");
 				break;
-			default: break;
+			default:
+				VK_ERROR(vk, "Unsupported graphics layer type %d", data->type);
+				return VK_ERROR_FEATURE_NOT_PRESENT;
 			}
 		}
 	}
@@ -820,6 +821,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 
 		render_gfx_begin_target(           //
 		    render,                        //
+		    "squash_eye",
 		    d->views[view].squash.gfx.rtr, //
 		    color);                        //
 
@@ -871,7 +873,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 	cmd_barrier_view_squash_images(                    //
 	    render->r->vk,                                 //
 	    d,                                             //
-	    render->r->cmd,                                // cmd
+	    render->r->frame->cmd,                                // cmd
 	    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,          // src_access_mask
 	    VK_ACCESS_SHADER_READ_BIT,                     // dst_access_mask
 	    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,      // transition_from
@@ -879,16 +881,12 @@ comp_render_gfx_layers(struct render_gfx *render,
 	    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, // src_stage_mask
 	    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);        // dst_stage_mask
 
-	return;
-
-err_layer:
-	// Allocator reset at end of frame, nothing to clean up.
-	VK_ERROR(vk, "Layer processing failed, that shouldn't happen!");
+	return VK_SUCCESS;
 }
 
 
 
-void
+VkResult
 comp_render_gfx_dispatch(struct render_gfx *render,
                          const struct comp_layer *layers,
                          const uint32_t layer_count,
@@ -897,7 +895,7 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 	if (!d->target.initialized) {
 		VK_ERROR(render->r->vk, "Target hasn't been initialized, not rendering anything.");
 		assert(d->target.initialized);
-		return;
+		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
 	// Convenience.
@@ -919,7 +917,7 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		for (uint32_t view = 0; view < d->target.view_count; ++view) {
 			vds[view] = &proj->v[view];
 		}
-		crg_distortion_fast_path( //
+		return crg_distortion_fast_path( //
 		    render,               //
 		    d,                    //
 		    layer,                //
@@ -932,7 +930,7 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		for (uint32_t view = 0; view < d->target.view_count; ++view) {
 			vds[view] = &depth->v[view];
 		}
-		crg_distortion_fast_path( //
+		return crg_distortion_fast_path( //
 		    render,               //
 		    d,                    //
 		    layer,                //
@@ -947,17 +945,20 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		/*
 		 * Layer squashing.
 		 */
-		comp_render_gfx_layers( //
+		VkResult ret = comp_render_gfx_layers( //
 		    render,             //
 		    layers,             //
 		    layer_count,        //
 		    d,                  //
 		    transition_to);     //
+		if (ret != VK_SUCCESS) {
+			return ret;
+		}
 
 		/*
 		 * Distortion.
 		 */
-		crg_distortion_after_squash( //
+		return crg_distortion_after_squash( //
 		    render,                  //
 		    d);
 
@@ -966,5 +967,6 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		crg_clear_output( //
 		    render,       //
 		    d);           //
+		return VK_SUCCESS;
 	}
 }

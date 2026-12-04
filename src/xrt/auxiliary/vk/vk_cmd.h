@@ -183,7 +183,8 @@ vk_cmd_submit_locked(
  * * Takes queue lock.
  * * Submits @p cmd_buffer to the queue, along with the fence.
  * * Release queue lock.
- * * Waits for the fence to complete.
+ * * Waits for completion or device loss before releasing the submitted resources.
+ *   A missed deadline is returned as VK_TIMEOUT even if the work later completes.
  * * Destroys the fence.
  * * Destroy @p cmd_buffer.
  *

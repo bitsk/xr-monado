@@ -44,6 +44,7 @@
  */
 
 #include "xrt/xrt_compiler.h"
+#include "xrt/vultra_direct.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_config_have.h"
 #include "xrt/xrt_results.h"
@@ -147,14 +148,16 @@ compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_sessi
 		    !compositor_init_swapchain(c) ||
 		    !compositor_init_renderer(c)) {
 			COMP_ERROR(c, "Failed to init compositor %p", (void *)c);
-			c->base.base.base.destroy(&c->base.base.base);
-
 			return XRT_ERROR_VULKAN;
 		}
 		comp_target_set_title(c->target, WINDOW_TITLE);
 		comp_renderer_add_debug_vars(c->r);
 	}
 	// clang-format on
+
+	if (c->target->begin_session) {
+		c->target->begin_session(c->target);
+	}
 
 	return XRT_SUCCESS;
 }
@@ -192,7 +195,11 @@ compositor_predict_frame(struct xrt_compositor *xc,
 
 	COMP_SPEW(c, "PREDICT_FRAME");
 
-	comp_target_update_timings(c->target);
+	VkResult timing_result = comp_target_update_timings(c->target);
+	if (timing_result != VK_SUCCESS) {
+		COMP_ERROR(c, "Updating display feedback: %s", vk_result_string(timing_result));
+		return XRT_ERROR_VULKAN;
+	}
 
 	assert(comp_frame_is_invalid_locked(&c->frame.waited));
 
@@ -207,7 +214,8 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	    &wake_up_time_ns,            //
 	    &desired_present_time_ns,    //
 	    &present_slop_ns,            //
-	    &predicted_display_time_ns); //
+	    &predicted_display_time_ns,   //
+	    out_predicted_display_period_ns);
 
 	c->frame.waited.id = frame_id;
 	c->frame.waited.desired_present_time_ns = desired_present_time_ns;
@@ -218,7 +226,6 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	*out_wake_time_ns = wake_up_time_ns;
 	*out_predicted_gpu_time_ns = desired_present_time_ns; // Not quite right but close enough.
 	*out_predicted_display_time_ns = predicted_display_time_ns;
-	*out_predicted_display_period_ns = c->frame_interval_ns;
 
 	return XRT_SUCCESS;
 }
@@ -391,8 +398,12 @@ compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display
 	if (c->target && c->target->request_refresh_rate) {
 		xrt_result_t result = comp_target_request_refresh_rate(c->target, display_refresh_rate_hz);
 		// Assume refresh rate change is immediate
-		if (result == XRT_SUCCESS)
+		if (result == XRT_SUCCESS) {
 			c->frame_interval_ns = U_TIME_1S_IN_NS / display_refresh_rate_hz;
+			if (c->xdev->set_display_interval) {
+				c->xdev->set_display_interval(c->xdev, c->frame_interval_ns);
+			}
+		}
 		return result;
 	}
 #endif
@@ -410,6 +421,9 @@ compositor_destroy(struct xrt_compositor *xc)
 	// Need to do this as early as possible.
 	u_var_remove_root(c);
 
+	// Drain submitted frames before freeing their input swapchains and scratch storage.
+	comp_renderer_destroy(&c->r);
+
 	// Destroy any Vulkan resources, even if not used.
 	chl_scratch_free_resources(&c->scratch, &c->nr);
 
@@ -422,7 +436,6 @@ compositor_destroy(struct xrt_compositor *xc)
 	// Must be destroyed before Vulkan.
 	comp_swapchain_shared_destroy(&c->base.cscs, vk);
 
-	comp_renderer_destroy(&c->r);
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	comp_window_peek_destroy(&c->peek);
@@ -444,6 +457,11 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	vk_deinit_mutex(vk);
 
+	if (c->validation_messenger != VK_NULL_HANDLE) {
+		PFN_vkDestroyDebugUtilsMessengerEXT destroy = (PFN_vkDestroyDebugUtilsMessengerEXT)
+		    vk->vkGetInstanceProcAddr(vk->instance, "vkDestroyDebugUtilsMessengerEXT");
+		destroy(vk->instance, c->validation_messenger, NULL);
+	}
 	if (vk->instance != VK_NULL_HANDLE) {
 		vk->vkDestroyInstance(vk->instance, NULL);
 		vk->instance = VK_NULL_HANDLE;
@@ -490,19 +508,13 @@ compositor_check_and_prepare_xdev(struct comp_compositor *c, struct xrt_device *
 	          "this should be done in the driver.",
 	          xdev->str);
 
-	u_distortion_mesh_fill_in_compute(xdev);
-
-	// clang-format off
-	has_meshuv = (xdev->hmd->distortion.models & XRT_DISTORTION_MODEL_MESHUV) != 0;
-	// clang-format on
-
-	if (has_meshuv) {
-		return true;
+	xrt_result_t result =
+	    has_compute ? u_distortion_mesh_fill_in_compute(xdev, NULL) : u_distortion_mesh_fill_in_none(xdev);
+	if (result != XRT_SUCCESS) {
+		COMP_ERROR(c, "Failed to fill in meshuv on xdev '%s': %d.", xdev->str, result);
+		return false;
 	}
-
-	COMP_ERROR(c, "Failed to fill in meshuv on the xdev '%s'.", xdev->str);
-
-	return false;
+	return true;
 }
 
 
@@ -520,6 +532,10 @@ static const char *instance_extensions_common[] = {
 };
 
 static const char *optional_instance_extensions[] = {
+#ifdef VK_EXT_surface_maintenance1
+    VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+    VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+#endif
 #ifdef VK_EXT_swapchain_colorspace
     VK_EXT_SWAPCHAIN_COLORSPACE_EXTENSION_NAME,
 #endif
@@ -572,6 +588,9 @@ static const char *required_device_extensions[] = {
 };
 
 static const char *optional_device_extensions[] = {
+#ifdef VK_EXT_swapchain_maintenance1
+    VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+#endif
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
     VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
     VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
@@ -665,6 +684,10 @@ compositor_init_vulkan(struct comp_compositor *c)
 	struct u_extension_list_builder *required_instance_ext_builder = u_extension_list_builder_create();
 	struct u_extension_list_builder *optional_instance_ext_builder = u_extension_list_builder_create();
 
+	if (c->validation) {
+		u_extension_list_builder_append(required_instance_ext_builder, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+	}
+
 	// Every backend needs at least the common extensions.
 	u_extension_list_builder_append_array(       //
 	    required_instance_ext_builder,           //
@@ -704,6 +727,17 @@ compositor_init_vulkan(struct comp_compositor *c)
 	struct u_extension_list_builder *required_device_ext_builder = u_extension_list_builder_create();
 	struct u_extension_list_builder *optional_device_ext_builder = u_extension_list_builder_create();
 
+#ifdef XRT_OS_LINUX
+	if (c->direct_scene && strcmp(c->target_factory->identifier, "vk_display") == 0) {
+		const char *imports[] = {
+		    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+		    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+		    VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+		};
+		u_extension_list_builder_append_array(required_device_ext_builder, imports, ARRAY_SIZE(imports));
+	}
+#endif
+
 	// Required device extensions.
 	u_extension_list_builder_append_array(       //
 	    required_device_ext_builder,             //
@@ -715,6 +749,11 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    optional_device_ext_builder,             //
 	    optional_device_extensions,              //
 	    ARRAY_SIZE(optional_device_extensions)); //
+
+	if (c->direct_scene) {
+		const char *density[] = {VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME};
+		u_extension_list_builder_append_array(optional_device_ext_builder, density, ARRAY_SIZE(density));
+	}
 
 	// Add per target optional device extensions.
 	u_extension_list_builder_append_array(                   //
@@ -729,7 +768,8 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    u_extension_list_builder_build(&optional_device_ext_builder);
 
 	// Select required Vulkan version, suitable for both compositor and target
-	uint32_t required_instance_version = MAX(c->target_factory->required_instance_version, VK_API_VERSION_1_0);
+	uint32_t min_version = c->direct_scene ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
+	uint32_t required_instance_version = MAX(c->target_factory->required_instance_version, min_version);
 
 
 	/*
@@ -744,7 +784,12 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    .required_device_extensions = required_device_ext_list,
 	    .optional_device_extensions = optional_device_ext_list,
 	    .log_level = c->settings.log_level,
+	    .direct_scene = c->direct_scene,
+	    .direct_realtime = c->direct_realtime,
+	    .validation = c->validation,
+	    .validation_messenger = &c->validation_messenger,
 	    .only_compute_queue = c->settings.use_compute,
+	    .direct_display = strcmp(c->target_factory->identifier, "vk_display") == 0,
 	    .selected_gpu_index = c->settings.selected_gpu_index,
 	    .client_gpu_index = c->settings.client_gpu_index,
 	    .timeline_semaphore = true, // Flag is optional, not a hard requirement.
@@ -771,6 +816,8 @@ compositor_init_vulkan(struct comp_compositor *c)
 	static_assert(ARRAY_SIZE(vk_res.client_gpu_deviceLUID.data) == ARRAY_SIZE(c->settings.client_gpu_deviceLUID.data), "array size mismatch");
 	// clang-format on
 
+	c->settings.use_compute = vk_res.only_compute_queue;
+	comp_settings_set_formats(&c->settings);
 	c->settings.client_gpu_deviceUUID = vk_res.client_gpu_deviceUUID;
 	c->settings.selected_gpu_deviceUUID = vk_res.selected_gpu_deviceUUID;
 	c->settings.client_gpu_index = vk_res.client_gpu_index;
@@ -1034,6 +1081,9 @@ compositor_init_renderer(struct comp_compositor *c)
 	COMP_TRACE_MARKER();
 
 	c->r = comp_renderer_create(c, c->view_extents);
+	if (c->r == NULL) {
+		return false;
+	}
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	c->peek = comp_window_peek_create(c);
@@ -1041,7 +1091,7 @@ compositor_init_renderer(struct comp_compositor *c)
 	c->peek = NULL;
 #endif
 
-	return c->r != NULL;
+	return true;
 }
 
 static xrt_result_t
@@ -1060,6 +1110,147 @@ compositor_get_view_config(struct xrt_compositor_native *xcn,
 
 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 }
+
+static void
+compositor_client_info(struct comp_compositor *c, struct xrt_device *xdev, enum xrt_view_type view_type,
+                       uint32_t view_count, double scale, struct xrt_system_compositor_info *sys_info)
+{
+	struct xrt_compositor_info *info = &c->base.base.base.info;
+
+
+	/*
+	 * Formats.
+	 */
+
+	struct comp_vulkan_formats formats = {0};
+	comp_vulkan_formats_check(get_vk(c), &formats);
+	comp_vulkan_formats_copy_to_info(&formats, info);
+	comp_vulkan_formats_log(c->settings.log_level, &formats);
+
+
+	/*
+	 * Rest of info.
+	 */
+
+
+
+	// Required by OpenXR spec (minimum 16).
+	sys_info->max_layers = render_max_layers_capable( //
+	    get_vk(c),                                    //
+	    c->settings.use_compute,                      //
+	    XRT_MAX_LAYERS);                              //
+	sys_info->compositor_vk_deviceUUID = c->settings.selected_gpu_deviceUUID;
+	sys_info->client_vk_deviceUUID = c->settings.client_gpu_deviceUUID;
+	sys_info->client_d3d_deviceLUID = c->settings.client_gpu_deviceLUID;
+	sys_info->client_d3d_deviceLUID_valid = c->settings.client_gpu_deviceLUID_valid;
+	// @note If timewarp is disabled this is not supported.
+	sys_info->supports_fov_mutable = true;
+
+	// clang-format off
+	for (uint32_t i = 0; i < view_count; ++i) {
+		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
+		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
+		uint32_t w_2 = xdev->hmd->views[i].display.w_pixels * 2;
+		uint32_t h_2 = xdev->hmd->views[i].display.h_pixels * 2;
+
+		c->view_configs[0].views[i].recommended.width_pixels  = w;
+		c->view_configs[0].views[i].recommended.height_pixels = h;
+		c->view_configs[0].views[i].recommended.sample_count  = 1;
+		c->view_configs[0].views[i].max.width_pixels          = w_2;
+		c->view_configs[0].views[i].max.height_pixels         = h_2;
+		c->view_configs[0].views[i].max.sample_count          = 1;
+	}
+	// clang-format on
+	c->view_configs[0].view_type = view_type;
+	c->view_configs[0].view_count = view_count;
+	sys_info->view_types[0] = c->view_configs[0].view_type;
+	c->view_config_count = sys_info->view_type_count = 1; // Only one view config for now.
+
+	// If we can add e.g. video pass-through capabilities, we may need to change (augment) this list.
+	// Just copying it directly right now.
+	assert(xdev->hmd->blend_mode_count <= XRT_MAX_DEVICE_BLEND_MODES);
+	assert(xdev->hmd->blend_mode_count != 0);
+	assert(xdev->hmd->blend_mode_count <= ARRAY_SIZE(sys_info->supported_blend_modes));
+	for (size_t i = 0; i < xdev->hmd->blend_mode_count; ++i) {
+		assert(u_verify_blend_mode_valid(xdev->hmd->blend_modes[i]));
+		sys_info->supported_blend_modes[i] = xdev->hmd->blend_modes[i];
+	}
+	sys_info->supported_blend_mode_count = (uint8_t)xdev->hmd->blend_mode_count;
+
+}
+
+xrt_result_t
+comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_compositor **out)
+{
+	struct xrt_system_compositor_info info = {0};
+	// Direct reprojects client images into the native optical mesh. Recommend
+	// at most the actual per-eye display grid. Clients retain the full maximum.
+	compositor_client_info(c, c->xdev, XRT_VIEW_TYPE_STEREO, 2, MIN(c->settings.viewport_scale, 1.0f), &info);
+	info.max_layers = COMP_MULTI_DIRECT_PROJECTIONS;
+	c->base.base.base.info.requires_external_frame_sync = 1;
+	info.refresh_rate_count = 1;
+	info.refresh_rates_hz[0] = 1.0f / time_ns_to_s(c->frame_interval_ns);
+	c->base.base.base.get_display_refresh_rate = compositor_get_display_refresh_rate;
+	c->base.base.base.request_display_refresh_rate = compositor_request_display_refresh_rate;
+	struct u_pacing_app_factory *pacer = NULL;
+	xrt_result_t ret = u_pa_factory_create(&pacer);
+	if (ret != XRT_SUCCESS) return ret;
+	ret = comp_multi_create_system_compositor(&c->base.base, pacer, compositor_get_view_config, &info,
+	                                          COMP_MULTI_DISPLAY_OWNER, false, out);
+	if (ret != XRT_SUCCESS) u_paf_destroy(&pacer);
+	return ret;
+}
+
+struct comp_compositor *
+comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw, bool ffr, bool realtime)
+{
+	const struct comp_target_factory *factory = NULL;
+	for (size_t i = 0; i < ARRAY_SIZE(ctfs); i++) {
+		if (strcmp(ctfs[i]->identifier, target) == 0) {
+			factory = ctfs[i];
+			break;
+		}
+	}
+	if (factory == NULL || xdev->hmd == NULL || xdev->hmd->view_count != 2) {
+		U_LOG_E("Direct scene requires target '%s' and a stereo HMD", target);
+		return NULL;
+	}
+	struct comp_compositor *c = U_TYPED_CALLOC(struct comp_compositor);
+	if (c == NULL) return NULL;
+	c->direct_scene = true;
+	c->direct_ffr = ffr;
+	c->direct_atw = atw;
+	c->direct_realtime = realtime;
+	c->validation = validation;
+	c->xdev = xdev;
+	c->frame.waited.id = c->frame.rendering.id = -1;
+	comp_base_init(&c->base);
+	c->base.base.base.destroy = compositor_destroy;
+	chl_scratch_init(&c->scratch); // CPU debug locks only. No eye images.
+	comp_settings_init(&c->settings, xdev);
+	c->settings.use_compute = false;
+	c->frame_interval_ns = c->settings.nominal_frame_interval_ns;
+
+	if (!compositor_check_and_prepare_xdev(c, xdev) || !compositor_init_window_pre_vulkan(c, factory) ||
+	    !compositor_init_vulkan(c) || !compositor_init_window_post_vulkan(c) || !compositor_init_swapchain(c)) {
+		goto fail;
+	}
+	c->settings.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+	c->nr.vk = &c->base.vk;
+	c->nr.view_count = 2;
+	c->settings.format_count = 2;
+	c->settings.formats[0] = VK_FORMAT_B8G8R8A8_SRGB;
+	c->settings.formats[1] = VK_FORMAT_R8G8B8A8_SRGB;
+	c->r = comp_renderer_create(c, (VkExtent2D){0});
+	if (c->r == NULL || !comp_target_has_images(c->target)) goto fail;
+	comp_target_set_title(c->target, "Vultra-Direct");
+	return c;
+
+fail:
+	compositor_destroy(&c->base.base.base);
+	return NULL;
+}
+
 
 xrt_result_t
 comp_main_create_system_compositor(struct xrt_device *xdev,
@@ -1168,68 +1359,9 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	 * remember to update the GL client as well.
 	 */
 
-	struct xrt_compositor_info *info = &c->base.base.base.info;
-
-
-	/*
-	 * Formats.
-	 */
-
-	struct comp_vulkan_formats formats = {0};
-	comp_vulkan_formats_check(get_vk(c), &formats);
-	comp_vulkan_formats_copy_to_info(&formats, info);
-	comp_vulkan_formats_log(c->settings.log_level, &formats);
-
-
-	/*
-	 * Rest of info.
-	 */
-
 	struct xrt_system_compositor_info sys_info_storage = {0};
 	struct xrt_system_compositor_info *sys_info = &sys_info_storage;
-
-	// Required by OpenXR spec (minimum 16).
-	sys_info->max_layers = render_max_layers_capable( //
-	    get_vk(c),                                    //
-	    c->settings.use_compute,                      //
-	    XRT_MAX_LAYERS);                              //
-	sys_info->compositor_vk_deviceUUID = c->settings.selected_gpu_deviceUUID;
-	sys_info->client_vk_deviceUUID = c->settings.client_gpu_deviceUUID;
-	sys_info->client_d3d_deviceLUID = c->settings.client_gpu_deviceLUID;
-	sys_info->client_d3d_deviceLUID_valid = c->settings.client_gpu_deviceLUID_valid;
-	// @note If timewarp is disabled this is not supported.
-	sys_info->supports_fov_mutable = true;
-
-	// clang-format off
-	for (uint32_t i = 0; i < view_count; ++i) {
-		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
-		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
-		uint32_t w_2 = xdev->hmd->views[i].display.w_pixels * 2;
-		uint32_t h_2 = xdev->hmd->views[i].display.h_pixels * 2;
-
-		c->view_configs[0].views[i].recommended.width_pixels  = w;
-		c->view_configs[0].views[i].recommended.height_pixels = h;
-		c->view_configs[0].views[i].recommended.sample_count  = 1;
-		c->view_configs[0].views[i].max.width_pixels          = w_2;
-		c->view_configs[0].views[i].max.height_pixels         = h_2;
-		c->view_configs[0].views[i].max.sample_count          = 1;
-	}
-	// clang-format on
-	c->view_configs[0].view_type = view_type;
-	c->view_configs[0].view_count = view_count;
-	sys_info->view_types[0] = c->view_configs[0].view_type;
-	c->view_config_count = sys_info->view_type_count = 1; // Only one view config for now.
-
-	// If we can add e.g. video pass-through capabilities, we may need to change (augment) this list.
-	// Just copying it directly right now.
-	assert(xdev->hmd->blend_mode_count <= XRT_MAX_DEVICE_BLEND_MODES);
-	assert(xdev->hmd->blend_mode_count != 0);
-	assert(xdev->hmd->blend_mode_count <= ARRAY_SIZE(sys_info->supported_blend_modes));
-	for (size_t i = 0; i < xdev->hmd->blend_mode_count; ++i) {
-		assert(u_verify_blend_mode_valid(xdev->hmd->blend_modes[i]));
-		sys_info->supported_blend_modes[i] = xdev->hmd->blend_modes[i];
-	}
-	sys_info->supported_blend_mode_count = (uint8_t)xdev->hmd->blend_mode_count;
+	compositor_client_info(c, xdev, view_type, view_count, scale, sys_info);
 
 	u_var_add_root(c, "Compositor", true);
 
@@ -1290,7 +1422,7 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	}
 
 	xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config, sys_info,
-	                                           !c->deferred_surface, out_xsysc);
+	                                           COMP_MULTI_RENDER_THREAD, !c->deferred_surface, out_xsysc);
 	if (xret == XRT_SUCCESS) {
 		return xret;
 	}

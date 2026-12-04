@@ -14,8 +14,6 @@ add_library(
 	comp_high_level_render.h
 	comp_high_level_scratch.c
 	comp_high_level_scratch.h
-	comp_layer_accum.h
-	comp_layer_accum.c
 	comp_render.h
 	comp_render_cs.c
 	comp_render_gfx.c
@@ -34,5 +32,5 @@ add_library(
 target_link_libraries(
 	comp_util
 	PUBLIC xrt-interfaces comp_includes
-	PRIVATE aux_util aux_os aux_vk comp_render
+	PRIVATE aux_util aux_os aux_vk comp_render comp_layer_accum
 	)

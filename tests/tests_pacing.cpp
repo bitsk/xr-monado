@@ -153,21 +153,21 @@ doFrame(SimulatedDisplayTimingQueue &display_timing_queue,
 	clock.advance_to(wake_time_ns);
 	clock.advance(wake_delay);
 	processDisplayTimingQueue(display_timing_queue, clock.now(), upc);
-	u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now(), 0);
 
 	// begin (after delay)
 	clock.advance(begin_delay);
 	processDisplayTimingQueue(display_timing_queue, clock.now(), upc);
-	u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now(), 0);
 
 	// spend cpu time drawing
 	clock.advance(draw_delay);
-	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now(), 0);
 
 	// spend cpu time before submit
 	clock.advance(submit_delay);
 	processDisplayTimingQueue(display_timing_queue, clock.now(), upc);
-	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now());
+	u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now(), 0);
 
 	// spend gpu time before present
 	clock.advance(gpu_time_after_submit);
@@ -222,19 +222,19 @@ TEST_CASE("u_pacing_compositor_display_timing")
 		// We have a 16ms period
 		// wake promptly
 		clock.advance(wakeDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now(), 0);
 
 		// start promptly
 		clock.advance(shortBeginDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend cpu time drawing
 		clock.advance(shortDrawDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend a little cpu time submitting the work to the GPU
 		clock.advance(shortSubmitDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now(), 0);
 
 		// spend time in gpu rendering until present
 		clock.advance(shortGpuTime);
@@ -282,19 +282,19 @@ TEST_CASE("u_pacing_compositor_display_timing")
 		// We have a 16ms period
 		// wake promptly
 		clock.advance(wakeDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame_id, clock.now(), 0);
 
 		// waste time before beginframe
 		clock.advance(longBeginDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend cpu time drawing
 		clock.advance(longDrawDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, clock.now(), 0);
 
 		// spend a little cpu time submitting the work to the GPU
 		clock.advance(shortSubmitDelay);
-		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, frame_id, clock.now(), 0);
 
 		// spend time in gpu rendering until present
 		clock.advance(longGpuTime);
@@ -341,11 +341,11 @@ TEST_CASE("u_pacing_compositor_display_timing")
 	u_pc_destroy(&upc);
 }
 
-TEST_CASE("u_pacing_compositor_fake")
+TEST_CASE("u_pacing_compositor_phase")
 {
 	MockClock clock;
 	u_pacing_compositor *upc = nullptr;
-	REQUIRE(XRT_SUCCESS == u_pc_fake_create(frame_interval_ns.count(), clock.now(), &upc));
+	REQUIRE(XRT_SUCCESS == u_pc_phase_create(frame_interval_ns.count(), clock.now(), &upc));
 	REQUIRE(upc != nullptr);
 
 	clock.advance(1ms);
@@ -400,5 +400,198 @@ TEST_CASE("u_pacing_compositor_fake")
 			drainDisplayTimingQueue(queue, clock.now(), upc);
 		}
 	}
+	u_pc_destroy(&upc);
+}
+
+TEST_CASE("Display phase pacer follows completed GPU work and reports missed refreshes")
+{
+	const int64_t period = 11112963;
+	const int64_t start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto p = predict(start);
+	int64_t cold = p.desired_present_time_ns - p.wake_up_time_ns;
+	int64_t completed = start;
+	for (int i = 0; i < 20; ++i) {
+		completed += 2 * period;
+		upc->gpu_complete(upc, p.frame_id, completed - 8 * period, completed);
+		p = predict(completed);
+	}
+	CHECK(p.predicted_display_period_ns == 2 * period);
+	CHECK(p.desired_present_time_ns - p.wake_up_time_ns > cold);
+	CHECK(p.desired_present_time_ns - p.wake_up_time_ns <= 2 * period);
+	for (int i = 0; i < 80; ++i) {
+		completed += period;
+		upc->gpu_complete(upc, p.frame_id, completed - period / 3 + (i % 2 ? 100000 : -100000), completed);
+		p = predict(completed);
+	}
+	CHECK(p.predicted_display_period_ns == period);
+	CHECK(p.desired_present_time_ns - p.wake_up_time_ns < cold);
+	auto next = predict(completed);
+	CHECK(next.desired_present_time_ns == p.desired_present_time_ns + period);
+	u_pc_update_vblank_from_display_control(upc, next.desired_present_time_ns + period / 32);
+	auto missed = predict(next.desired_present_time_ns + 2 * period);
+	CHECK(missed.predicted_display_period_ns == 3 * period);
+	CHECK(missed.wake_up_time_ns >= next.desired_present_time_ns + 2 * period);
+
+	// A warm-up session stopped. Its final GPU submission can complete after the next session begins.
+	int64_t resumed = missed.desired_present_time_ns + 403 * period;
+	upc->begin_session(upc);
+	upc->gpu_complete(upc, missed.frame_id, resumed - 5 * period, resumed);
+	auto first = predict(resumed);
+	CHECK(first.frame_id == missed.frame_id + 1);
+	CHECK(first.predicted_display_period_ns == period);
+	CHECK(first.desired_present_time_ns - first.wake_up_time_ns == cold);
+	upc->gpu_complete(upc, first.frame_id, first.desired_present_time_ns - period / 2,
+	                  first.desired_present_time_ns);
+	auto second = predict(first.wake_up_time_ns + period);
+	CHECK(second.predicted_display_period_ns == period);
+	CHECK(second.desired_present_time_ns - first.desired_present_time_ns == period);
+
+	// Returning from a blocked acquisition changes wall time but does not make CPU recording slower.
+	auto lead_after_acquiring = [&](int64_t blocked) {
+		upc->begin_session(upc);
+		auto frame = predict(resumed);
+		const int64_t cpu_work_ns = period / 8;
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, frame.frame_id, resumed, 0);
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, frame.frame_id,
+		                resumed + blocked + cpu_work_ns, blocked);
+		auto next = predict(resumed + blocked + cpu_work_ns);
+		return next.desired_present_time_ns - next.wake_up_time_ns;
+	};
+	auto busy_lead = lead_after_acquiring(0);
+	CHECK(busy_lead > cold);
+	CHECK(lead_after_acquiring(period) == busy_lead);
+	CHECK(lead_after_acquiring(2 * period) == busy_lead);
+	u_pc_destroy(&upc);
+}
+
+TEST_CASE("Late warp targets the next physical scan when the scene budget exceeds its remaining time")
+{
+	const int64_t period = 11112963;
+	const int64_t start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	u_pc_phase_scan_every_vblank(upc);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto first = predict(start);
+	auto next_scan = first.desired_present_time_ns + period;
+	auto late = predict(next_scan - 1000000);
+	CHECK(late.desired_present_time_ns == next_scan);
+	CHECK(late.wake_up_time_ns >= next_scan - 1000000);
+	auto missed = predict(next_scan + 2 * period);
+	CHECK(missed.desired_present_time_ns == next_scan + 3 * period);
+	CHECK(missed.predicted_display_period_ns == 3 * period);
+	u_pc_destroy(&upc);
+}
+
+TEST_CASE("FIFO scan feedback corrects display prediction independently of render scheduling")
+{
+	const int64_t period = 11112963;
+	const int64_t start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto first = predict(start);
+	auto second = predict(first.wake_up_time_ns);
+	const int64_t offset = first.predicted_display_time_ns - first.desired_present_time_ns;
+	const int64_t edge = first.desired_present_time_ns + 2 * period;
+	u_pc_update_vblank_from_display_control(upc, edge);
+	upc->present_bounds(upc, first.frame_id, edge - 1, edge + period);
+	auto before = predict(edge);
+	CHECK(before.predicted_display_time_ns - before.desired_present_time_ns == offset);
+
+	upc->present_bounds(upc, first.frame_id, edge - 1000, edge + 500);
+	auto after = predict(before.wake_up_time_ns);
+	CHECK(after.predicted_display_time_ns - after.desired_present_time_ns == offset + 2 * period);
+	CHECK(after.desired_present_time_ns - before.desired_present_time_ns == period);
+	CHECK(after.wake_up_time_ns - before.wake_up_time_ns == period);
+	upc->present_bounds(upc, second.frame_id, edge + 1, edge + 1000);
+	auto missing = predict(after.wake_up_time_ns);
+	CHECK(missing.predicted_display_time_ns - missing.desired_present_time_ns == offset + 2 * period);
+
+	upc->present_bounds(upc, second.frame_id, edge - 1000, edge + 500);
+	upc->present_bounds(upc, first.frame_id, edge - 1000, edge + 500);
+	auto refined = predict(missing.wake_up_time_ns);
+	CHECK(refined.predicted_display_time_ns - refined.desired_present_time_ns == offset + period);
+	upc->begin_session(upc);
+	u_pc_update_vblank_from_display_control(upc, edge);
+	upc->present_bounds(upc, second.frame_id, edge - 1000, edge + 500);
+	auto resumed = predict(edge);
+	CHECK(resumed.predicted_display_time_ns - resumed.desired_present_time_ns == offset);
+	u_pc_destroy(&upc);
+}
+
+TEST_CASE("Direct FIFO uses distinct scan edges for consecutive pose targets after a late wake")
+{
+	constexpr int64_t period = 11112963, start = 100 * period;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	u_pc_phase_scan_every_vblank(upc);
+	auto predict = [&](int64_t now) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p;
+	};
+	auto first = predict(start);
+	auto second = predict(first.wake_up_time_ns);
+	const int64_t offset = first.predicted_display_time_ns - first.desired_present_time_ns;
+	const int64_t edge = first.desired_present_time_ns + 2 * period;
+	u_pc_update_vblank_from_display_control(upc, edge);
+	upc->present_bounds(upc, first.frame_id, edge - 1000, edge + 500);
+	auto third = predict(edge + 100000);
+	CHECK(third.wake_up_time_ns == edge + 100000);
+	CHECK(third.predicted_display_time_ns == edge + 2 * period + offset);
+	// A second ID apparently observed at the same scan cannot remove one
+	// period of FIFO latency from all following head-pose predictions.
+	upc->present_bounds(upc, second.frame_id, edge - 1000, edge + 500);
+	auto fourth = predict(edge + period);
+	CHECK(fourth.predicted_display_time_ns == third.predicted_display_time_ns + period);
+	CHECK(fourth.desired_present_time_ns == third.desired_present_time_ns + period);
+	u_pc_destroy(&upc);
+}
+
+TEST_CASE("FIRST_PIXEL_OUT thread wake jitter does not shift the next display target")
+{
+	constexpr int64_t period = 11112963, start = period * 100;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(u_pc_phase_create(period, start, &upc) == XRT_SUCCESS);
+	auto next_target = [&](int64_t observation) {
+		u_pc_update_vblank_from_display_control(upc, observation);
+		CompositorPredictions p;
+		u_pc_predict(upc, observation, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		return p.desired_present_time_ns;
+	};
+	// A physical display cannot enter vblank later just because its waiter
+	// was delayed. Also cover a missed notification and expiry after a pause.
+	CHECK(next_target(start + 40000) == start + period + 40000);
+	CHECK(next_target(start + period + 1900000) == start + 2 * period + 40000);
+	CHECK(next_target(start + 3 * period + 20000) == start + 4 * period + 20000);
+	CHECK(next_target(start + 50 * period + 700000) == start + 51 * period + 700000);
+	upc->begin_session(upc);
+	CHECK(next_target(start + 51 * period + 1200000) == start + 52 * period + 1200000);
 	u_pc_destroy(&upc);
 }

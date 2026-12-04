@@ -80,6 +80,7 @@ struct ipc_swapchain_data
 	uint32_t height;
 	uint64_t format;
 	uint32_t image_count;
+	uint32_t array_size;
 
 	bool active;
 };
@@ -343,6 +344,10 @@ ipc_server_mainloop_deinit(struct ipc_server_mainloop *ml);
  */
 int
 ipc_server_mainloop_init(struct ipc_server_mainloop *ml, bool no_stdin);
+#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+int
+ipc_server_mainloop_open_display_owner(struct ipc_server_mainloop *ml);
+#endif
 
 /*!
  * @brief Poll the mainloop.
@@ -381,6 +386,8 @@ struct ipc_server
 
 	struct ipc_shared_memory *isms[IPC_MAX_CLIENTS];
 
+	bool display_owner;
+	xrt_result_t (*reserve_projections)(struct xrt_system_compositor *, struct xrt_compositor *, uint32_t);
 	struct ipc_server_mainloop ml;
 
 	// Is the mainloop supposed to run.

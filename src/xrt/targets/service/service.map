@@ -1,0 +1,4 @@
+XR_MONADO_SERVICE_1 {
+	global: xrt_service_run;
+	local: *;
+};

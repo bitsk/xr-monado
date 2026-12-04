@@ -2,30 +2,37 @@
 // Qiyu HMD consumes the sole OEM body-pose stream; hardware belongs to device-io.
 #include "xrt/xrt_device.h"
 #include "math/m_api.h"
+#include "math/m_relation_history.h"
 #include "os/os_time.h"
 #include "util/u_device.h"
-#include "util/u_distortion_mesh.h"
 #include "a081_optics.h"
+#include "a081_atw.h"
 #include "util/u_logging.h"
 #include <xr/head/production-v2/a081_tracking_client.h>
 #include <xr/head/production-v2/a081_qvr_pose.h>
-#include "a081_eye_origin.h"
+#include "a081_pose_prediction.h"
 #include <errno.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+static const struct xrt_vec3 calibrated_ipd = {0.0634f, 0, 0}; // Stock svrapi_config IPD.
+
 struct a081 {
 	struct xrt_device base;
+	struct m_relation_history *history;
+	const struct qiyu_hmd_profile *profile;
 	pthread_mutex_t mutex;
 	pthread_t thread;
 	atomic_bool running;
 	bool started;
+	int64_t frame_interval_ns; // Protected by the tracking mutex.
 	int64_t sample_time_ns;
 	struct xrt_space_relation stock_relation;
 	uint64_t positive_poses;
@@ -34,6 +41,8 @@ struct a081 {
 	unsigned pose_query_flags;
 	uint64_t stream_packets, stock_pose_packets;
 };
+
+_Static_assert(offsetof(struct a081, base) == 0, "xrt_device must lead the A081 allocation");
 
 static bool read_text(const char *path, char *value, size_t size)
 {
@@ -49,6 +58,7 @@ static void reset_stream_tracking(struct a081 *d)
 {
 	pthread_mutex_lock(&d->mutex);
 	d->sample_time_ns = 0;
+	m_relation_history_clear(d->history);
 	memset(&d->stock_relation, 0, sizeof(d->stock_relation));
 	pthread_mutex_unlock(&d->mutex);
 }
@@ -97,6 +107,10 @@ static void *read_tracking_stream(void *ptr)
 			// The OEM high-rate estimator already carries its own IMU,
 			// visual corrections and quality. Publish one estimator rather
 			// than switching to a second filter on position-quality changes.
+			const int64_t stamp = (int64_t)packet.sample_monotonic_ns;
+			if (!valid || stamp <= d->sample_time_ns || stamp - d->sample_time_ns > 2 * d->frame_interval_ns)
+				m_relation_history_clear(d->history);
+			if (valid) m_relation_history_push(d->history, &relation, stamp);
 			d->stock_relation = relation;
 			if (before != relation.relation_flags)
 				U_LOG_I("A081_HEAD_STATE seq=%lu raw_valid=%d relation_flags=%u position_quality=%g",
@@ -162,20 +176,82 @@ void a081_qvr_pose_timing(struct xrt_device *xdev, char *buffer, unsigned size)
     pthread_mutex_unlock(&d->mutex);
 }
 
+static void set_display_interval(struct xrt_device *xdev, int64_t frame_ns)
+{
+	struct a081 *d = (struct a081 *)xdev;
+	pthread_mutex_lock(&d->mutex);
+	d->frame_interval_ns = frame_ns;
+	pthread_mutex_unlock(&d->mutex);
+}
+
+static void
+sample_head(struct a081 *d, int64_t at, struct xrt_space_relation *out, int64_t *sample_ns, uint64_t *packets)
+{
+	pthread_mutex_lock(&d->mutex);
+	*sample_ns = atomic_load(&d->running) ? d->sample_time_ns : 0;
+	*packets = d->stream_packets;
+	const int64_t frame_ns = d->frame_interval_ns;
+	const struct xrt_space_relation body = d->stock_relation;
+	pthread_mutex_unlock(&d->mutex);
+	a081_head_at(d->profile, &body, *sample_ns, os_monotonic_get_ns(), at, frame_ns, out);
+}
+
 static xrt_result_t get_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at, struct xrt_space_relation *out)
 {
-	(void)at; // This endpoint publishes the measured state; its runtime owns future prediction.
-	struct a081 *d = (struct a081 *)xdev;
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
-	memset(out, 0, sizeof(*out)); out->pose.orientation.w = 1;
+	int64_t sample_ns;
+	uint64_t packets;
+	sample_head((struct a081 *)xdev, at, out, &sample_ns, &packets);
+	return XRT_SUCCESS;
+}
+
+// Only the explicitly isolated display owner installs this provider, before
+// exporting the device to any OpenXR client. Its input is a sampled eye-centre
+// pose in XR coordinates, so it does not pass through the OEM body transform.
+static xrt_result_t
+get_replay_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t at, struct xrt_space_relation *out)
+{
+	if (name != XRT_INPUT_GENERIC_HEAD_POSE) return XRT_ERROR_INPUT_UNSUPPORTED;
+	struct a081 *d = (struct a081 *)xdev;
 	pthread_mutex_lock(&d->mutex);
-	if (atomic_load(&d->running) && d->sample_time_ns > 0) {
-		*out = d->stock_relation;
-		if (qiyu_profile_for_serial(xdev->serial) == &qiyu_a081_profile)
-			a081_eye_center_relation(out);
-	}
+	*out = d->stock_relation;
+	if (os_monotonic_get_ns() - d->sample_time_ns > 100 * U_TIME_1MS_IN_NS)
+		out->relation_flags = 0;
 	pthread_mutex_unlock(&d->mutex);
 	return XRT_SUCCESS;
+}
+
+bool
+a081_enable_replay_head(struct xrt_device *xdev)
+{
+	if (xdev->get_tracked_pose != get_pose) return false;
+	struct a081 *d = (struct a081 *)xdev;
+	atomic_store(&d->running, false);
+	if (d->started) pthread_join(d->thread, NULL);
+	d->started = false;
+	reset_stream_tracking(d);
+	xdev->get_tracked_pose = get_replay_pose;
+	return true;
+}
+
+void
+a081_replay_head_sample(struct xrt_device *xdev, const struct xrt_space_relation *head, int64_t sample_ns)
+{
+	struct a081 *d = (struct a081 *)xdev;
+	pthread_mutex_lock(&d->mutex);
+	d->stock_relation = *head;
+	d->sample_time_ns = sample_ns;
+	pthread_mutex_unlock(&d->mutex);
+}
+
+bool
+a081_get_atw_views(struct xrt_device *xdev, int64_t at, struct xrt_space_relation *head, struct xrt_pose eyes[2],
+                   int64_t *sample_ns, uint64_t *packets)
+{
+	if (xdev->get_tracked_pose != get_pose) return false;
+	sample_head((struct a081 *)xdev, at, head, sample_ns, packets);
+	for (unsigned i = 0; i < 2; i++) u_device_get_view_pose(&calibrated_ipd, i, &eyes[i]);
+	return true;
 }
 
 static xrt_result_t get_views(struct xrt_device *d, const struct xrt_vec3 *eye_relation, int64_t at,
@@ -183,8 +259,18 @@ static xrt_result_t get_views(struct xrt_device *d, const struct xrt_vec3 *eye_r
                      struct xrt_space_relation *head, struct xrt_fov *fovs, struct xrt_pose *poses)
 {
 	(void)eye_relation;
-	const struct xrt_vec3 calibrated_ipd = {0.0634f, 0, 0}; // Stock svrapi_config, not a measured current IPD.
 	return u_device_get_view_poses(d, &calibrated_ipd, at, view_type, count, head, fovs, poses);
+}
+
+static xrt_result_t
+get_recorded_stereo_views(struct xrt_device *xdev, int64_t at, struct xrt_space_relation *head, struct xrt_pose eyes[2])
+{
+	struct a081 *d = (struct a081 *)xdev;
+	if (m_relation_history_get_recorded(d->history, at, head) == M_RELATION_HISTORY_RESULT_INVALID)
+		return XRT_SUCCESS;
+	a081_eye_center_relation(d->profile, head);
+	for (uint32_t i = 0; i < 2; i++) u_device_get_view_pose(&calibrated_ipd, i, &eyes[i]);
+	return XRT_SUCCESS;
 }
 
 static void destroy(struct xrt_device *xdev)
@@ -193,6 +279,7 @@ static void destroy(struct xrt_device *xdev)
 	atomic_store(&d->running, false);
 	if (d->started) pthread_join(d->thread, NULL);
 	U_LOG_I("A081 stopped: packets=%lu raw_pose_records=%lu", d->stream_packets, d->stock_pose_packets);
+	m_relation_history_destroy(&d->history);
 	pthread_mutex_destroy(&d->mutex);
 	u_device_free(xdev);
 }
@@ -211,6 +298,7 @@ struct xrt_device *a081_create(void)
 	}
 	const struct qiyu_hmd_profile *profile = qiyu_selected_profile();
 	struct a081 *d = U_DEVICE_ALLOCATE(struct a081, U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE, 1, 0);
+	d->profile = profile;
 	atomic_init(&d->running, false);
 	pthread_mutex_init(&d->mutex, NULL);
 	const char *pose_profile = getenv("A081_QVR_POSE_PROFILE");
@@ -231,13 +319,17 @@ struct xrt_device *a081_create(void)
 	xdev->supported.orientation_tracking = true; xdev->supported.position_tracking = true;
 	xdev->tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
 	xdev->update_inputs = u_device_noop_update_inputs;
+	m_relation_history_create(&d->history);
+	xdev->get_recorded_stereo_views = get_recorded_stereo_views;
 	xdev->get_tracked_pose = get_pose; xdev->get_view_poses = get_views;
 	xdev->get_visibility_mask = u_device_get_visibility_mask; xdev->destroy = destroy;
 	xdev->hmd->view_count = 2;
 	xdev->hmd->blend_modes[0] = XRT_BLEND_MODE_OPAQUE;
 	xdev->hmd->blend_mode_count = 1;
 	xdev->hmd->screens[0].w_pixels = 1920; xdev->hmd->screens[0].h_pixels = 3664;
-	xdev->hmd->screens[0].nominal_frame_interval_ns = 1000000000 / 72;
+	xdev->hmd->screens[0].nominal_frame_interval_ns = INT64_C(1000000000) / profile->nominal_refresh_hz;
+	d->frame_interval_ns = xdev->hmd->screens[0].nominal_frame_interval_ns;
+	xdev->set_display_interval = set_display_interval;
 	for (unsigned i = 0; i < 2; i++) {
 		xdev->hmd->views[i].display.w_pixels = 1832; xdev->hmd->views[i].display.h_pixels = 1920;
 		xdev->hmd->views[i].viewport.x_pixels = 0; xdev->hmd->views[i].viewport.y_pixels = 1832 * i;
@@ -246,10 +338,15 @@ struct xrt_device *a081_create(void)
 		xdev->hmd->distortion.fov[i] = (struct xrt_fov){-atanf(profile->frustum_half_width_m/.0578449f), atanf(profile->frustum_half_width_m/.0578449f),
 		                                                        atanf(profile->frustum_half_height_m/.0578449f), -atanf(profile->frustum_half_height_m/.0578449f)};
 	}
-	a081_setup_optics(xdev);
+	xrt_result_t optics = a081_setup_optics(xdev);
+	if (optics != XRT_SUCCESS) {
+		U_LOG_E("%s RGB distortion mesh generation failed: %d", profile->model, optics);
+		destroy(xdev);
+		return NULL;
+	}
 	U_LOG_I("%s stock optical map: display FOV, RGB polynomial, panel overscan scale; physical acceptance pending", profile->model);
-	U_LOG_W("%s QVR pose: SDK android-portrait-v1, %s; metric factory calibration; physical acceptance pending; OEM motion state for runtime prediction", profile->model,
-	        profile == &qiyu_a081_profile ? "factory body-to-eye extrinsic, shared tracking world; OpenVR applies it after prediction" : "raw tracking origin");
+	U_LOG_I("%s QVR pose: SDK android-portrait-v1, model factory body-to-eye in shared world; "
+	        "native XRT predicts body at query time; OpenVR submits the measured body", profile->model);
 	atomic_store(&d->running, true);
 	if (pthread_create(&d->thread, NULL, read_tracking_stream, d)) { destroy(xdev); return NULL; }
 	d->started = true;

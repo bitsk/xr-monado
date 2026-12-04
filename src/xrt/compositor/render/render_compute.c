@@ -7,6 +7,9 @@
  * @ingroup comp_render
  */
 
+#include <inttypes.h>
+#include <stdio.h>
+
 #include "math/m_api.h"
 #include "math/m_matrix_4x4_f64.h"
 
@@ -278,6 +281,29 @@ update_compute_descriptor_set_target(struct vk_bundle *vk,
 	    NULL);                             // pDescriptorCopies
 }
 
+// Timestamp the same compute stage on both sides of each real dispatch. Adjacent
+// layout transitions are included in the whole-frame query, outside this interval.
+static void
+dispatch(struct render_compute *render, const char *name, uint32_t x, uint32_t y, uint32_t z)
+{
+	struct render_resources *r = render->r;
+	uint32_t query = 2 + 2 * r->frame->pass_count;
+	if (render->r->frame->profile_passes) {
+		assert(r->frame->pass_count < RENDER_MAX_GPU_PASSES);
+		r->vk->vkCmdWriteTimestamp(r->frame->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, r->frame->query_pool, query);
+	}
+	r->vk->vkCmdDispatch(r->frame->cmd, x, y, z);
+	if (render->r->frame->profile_passes) {
+		r->vk->vkCmdWriteTimestamp(r->frame->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, r->frame->query_pool, query + 1);
+		r->frame->passes[r->frame->pass_count].name = name;
+		r->frame->passes[r->frame->pass_count].x = x;
+		r->frame->passes[r->frame->pass_count].y = y;
+		r->frame->passes[r->frame->pass_count].z = z;
+		r->frame->pass_count++;
+	}
+}
+
+
 static void
 dispatch_project_pipeline(struct render_compute *render,
                           VkSampler src_samplers[XRT_MAX_VIEWS],
@@ -297,7 +323,7 @@ dispatch_project_pipeline(struct render_compute *render,
 	 */
 
 	struct render_compute_distortion_ubo_data *data =
-	    (struct render_compute_distortion_ubo_data *)r->compute.distortion.ubo.mapped;
+	    (struct render_compute_distortion_ubo_data *)r->frame->distortion_ubo.mapped;
 	for (uint32_t i = 0; i < render->r->view_count; ++i) {
 		data->views[i] = views[i];
 		data->post_transforms[i] = src_norm_rects[i];
@@ -318,7 +344,7 @@ dispatch_project_pipeline(struct render_compute *render,
 
 	vk_cmd_image_barrier_gpu_locked( //
 	    vk,                          //
-	    r->cmd,                      //
+	    r->frame->cmd,                      //
 	    target_image,                //
 	    0,                           //
 	    VK_ACCESS_SHADER_WRITE_BIT,  //
@@ -345,18 +371,18 @@ dispatch_project_pipeline(struct render_compute *render,
 	    r->compute.target_binding,        //
 	    target_image_view,                //
 	    r->compute.ubo_binding,           //
-	    r->compute.distortion.ubo.buffer, //
+	    r->frame->distortion_ubo.buffer, //
 	    VK_WHOLE_SIZE,                    //
 	    render->shared_descriptor_set,    //
 	    render->r->view_count);           //
 
 	vk->vkCmdBindPipeline(              //
-	    r->cmd,                         //
+	    r->frame->cmd,                         //
 	    VK_PIPELINE_BIND_POINT_COMPUTE, // pipelineBindPoint
 	    pipeline);                      // pipeline
 
 	vk->vkCmdBindDescriptorSets(               //
-	    r->cmd,                                //
+	    r->frame->cmd,                                //
 	    VK_PIPELINE_BIND_POINT_COMPUTE,        // pipelineBindPoint
 	    r->compute.distortion.pipeline_layout, // layout
 	    0,                                     // firstSet
@@ -370,11 +396,7 @@ dispatch_project_pipeline(struct render_compute *render,
 	calc_dispatch_dims_views(views, render->r->view_count, &w, &h);
 	assert(w != 0 && h != 0);
 
-	vk->vkCmdDispatch(  //
-	    r->cmd,         //
-	    w,              // groupCountX
-	    h,              // groupCountY
-	    r->view_count); // groupCountZ
+	dispatch(render, pipeline == r->compute.distortion.pipeline ? "distortion" : "distortion_timewarp", w, h, r->view_count);
 
 	VkImageMemoryBarrier memoryBarrier = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -389,7 +411,7 @@ dispatch_project_pipeline(struct render_compute *render,
 	};
 
 	vk->vkCmdPipelineBarrier(                 //
-	    r->cmd,                               //
+	    r->frame->cmd,                               //
 	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, //
 	    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,    //
 	    0,                                    //
@@ -421,7 +443,7 @@ render_compute_init(struct render_compute *render, struct render_resources *r)
 	for (uint32_t i = 0; i < RENDER_MAX_LAYER_RUNS_COUNT(r); i++) {
 		ret = vk_create_descriptor_set(             //
 		    vk,                                     // vk_bundle
-		    r->compute.descriptor_pool,             // descriptor_pool
+		    r->frame->descriptor_pool,             // descriptor_pool
 		    r->compute.layer.descriptor_set_layout, // descriptor_set_layout
 		    &render->layer_descriptor_sets[i]);     // descriptor_set
 		VK_CHK_WITH_RET(ret, "vk_create_descriptor_set", false);
@@ -431,7 +453,7 @@ render_compute_init(struct render_compute *render, struct render_resources *r)
 
 	ret = vk_create_descriptor_set(                  //
 	    vk,                                          // vk_bundle
-	    r->compute.descriptor_pool,                  // descriptor_pool
+	    r->frame->descriptor_pool,                  // descriptor_pool
 	    r->compute.distortion.descriptor_set_layout, // descriptor_set_layout
 	    &render->shared_descriptor_set);             // descriptor_set
 	VK_CHK_WITH_RET(ret, "vk_create_descriptor_set", false);
@@ -447,7 +469,7 @@ render_compute_begin(struct render_compute *render)
 	VkResult ret;
 	struct vk_bundle *vk = vk_from_render(render);
 
-	ret = vk->vkResetCommandPool(vk->device, render->r->cmd_pool, 0);
+	ret = vk->vkResetCommandPool(vk->device, render->r->frame->cmd_pool, 0);
 	VK_CHK_WITH_RET(ret, "vkResetCommandPool", false);
 
 	VkCommandBufferBeginInfo begin_info = {
@@ -456,20 +478,20 @@ render_compute_begin(struct render_compute *render)
 	};
 
 	ret = vk->vkBeginCommandBuffer( //
-	    render->r->cmd,             //
+	    render->r->frame->cmd,             //
 	    &begin_info);               //
 	VK_CHK_WITH_RET(ret, "vkBeginCommandBuffer", false);
 
 	vk->vkCmdResetQueryPool(   //
-	    render->r->cmd,        //
-	    render->r->query_pool, //
+	    render->r->frame->cmd,        //
+	    render->r->frame->query_pool, //
 	    0,                     // firstQuery
-	    2);                    // queryCount
+	    render->r->frame->profile_passes ? RENDER_QUERY_COUNT : 2); // queryCount
 
 	vk->vkCmdWriteTimestamp(               //
-	    render->r->cmd,                    //
+	    render->r->frame->cmd,                    //
 	    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, // pipelineStage
-	    render->r->query_pool,             //
+	    render->r->frame->query_pool,             //
 	    0);                                // query
 
 	return true;
@@ -482,18 +504,18 @@ render_compute_end(struct render_compute *render)
 	VkResult ret;
 
 	vk->vkCmdWriteTimestamp(                  //
-	    render->r->cmd,                       //
+	    render->r->frame->cmd,                       //
 	    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // pipelineStage
-	    render->r->query_pool,                //
+	    render->r->frame->query_pool,                //
 	    1);                                   // query
 
-	ret = vk->vkEndCommandBuffer(render->r->cmd);
+	ret = vk->vkEndCommandBuffer(render->r->frame->cmd);
 	VK_CHK_WITH_RET(ret, "vkEndCommandBuffer", false);
 
 	return true;
 }
 
-void
+VkResult
 render_compute_fini(struct render_compute *render)
 {
 	assert(render->r != NULL);
@@ -506,9 +528,10 @@ render_compute_fini(struct render_compute *render)
 		render->layer_descriptor_sets[i] = VK_NULL_HANDLE;
 	}
 
-	vk->vkResetDescriptorPool(vk->device, render->r->compute.descriptor_pool, 0);
+	VkResult ret = vk->vkResetDescriptorPool(vk->device, render->r->frame->descriptor_pool, 0);
 
 	render->r = NULL;
+	return ret;
 }
 
 void
@@ -547,12 +570,12 @@ render_compute_layers(struct render_compute *render,
 
 	VkPipeline pipeline = do_timewarp ? r->compute.layer.timewarp_pipeline : r->compute.layer.non_timewarp_pipeline;
 	vk->vkCmdBindPipeline(              //
-	    render->r->cmd,                 //
+	    render->r->frame->cmd,                 //
 	    VK_PIPELINE_BIND_POINT_COMPUTE, // pipelineBindPoint
 	    pipeline);                      // pipeline
 
 	vk->vkCmdBindDescriptorSets(          //
-	    r->cmd,                           //
+	    r->frame->cmd,                           //
 	    VK_PIPELINE_BIND_POINT_COMPUTE,   // pipelineBindPoint
 	    r->compute.layer.pipeline_layout, // layout
 	    0,                                // firstSet
@@ -566,11 +589,7 @@ render_compute_layers(struct render_compute *render,
 	calc_dispatch_dims_1_view(*view, &w, &h);
 	assert(w != 0 && h != 0);
 
-	vk->vkCmdDispatch( //
-	    r->cmd,        //
-	    w,             // groupCountX
-	    h,             // groupCountY
-	    1);            // groupCountZ
+	dispatch(render, do_timewarp ? "layer_timewarp" : "layer", w, h, 1);
 }
 
 void
@@ -611,7 +630,7 @@ render_compute_projection_timewarp(struct render_compute *render,
 	}
 
 	struct render_compute_distortion_ubo_data *data =
-	    (struct render_compute_distortion_ubo_data *)r->compute.distortion.ubo.mapped;
+	    (struct render_compute_distortion_ubo_data *)r->frame->distortion_ubo.mapped;
 	for (uint32_t i = 0; i < render->r->view_count; ++i) {
 		data->views[i] = views[i];
 		data->pre_transforms[i] = r->distortion.uv_to_tanangle[i];
@@ -663,7 +682,7 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
 	}
 
 	struct render_compute_distortion_ubo_data *data =
-	    (struct render_compute_distortion_ubo_data *)r->compute.distortion.ubo.mapped;
+	    (struct render_compute_distortion_ubo_data *)r->frame->distortion_ubo.mapped;
 	for (uint32_t i = 0; i < render->r->view_count; ++i) {
 		data->views[i] = views[i];
 		data->pre_transforms[i] = r->distortion.uv_to_tanangle[i];
@@ -715,7 +734,7 @@ render_compute_clear(struct render_compute *render,
 	}
 
 	struct render_compute_distortion_ubo_data *data =
-	    (struct render_compute_distortion_ubo_data *)r->compute.clear.ubo.mapped;
+	    (struct render_compute_distortion_ubo_data *)r->frame->clear_ubo.mapped;
 	for (uint32_t i = 0; i < render->r->view_count; ++i) {
 		data->views[i] = views[i];
 	}
@@ -734,7 +753,7 @@ render_compute_clear(struct render_compute *render,
 
 	vk_cmd_image_barrier_gpu_locked( //
 	    vk,                          //
-	    r->cmd,                      //
+	    r->frame->cmd,                      //
 	    target_image,                //
 	    0,                           //
 	    VK_ACCESS_SHADER_WRITE_BIT,  //
@@ -765,18 +784,18 @@ render_compute_clear(struct render_compute *render,
 	    r->compute.target_binding,        //
 	    target_image_view,                //
 	    r->compute.ubo_binding,           //
-	    r->compute.clear.ubo.buffer,      //
+	    r->frame->clear_ubo.buffer,      //
 	    VK_WHOLE_SIZE,                    // ubo_size
 	    render->shared_descriptor_set,    // descriptor_set
 	    render->r->view_count);           //
 
 	vk->vkCmdBindPipeline(              //
-	    r->cmd,                         //
+	    r->frame->cmd,                         //
 	    VK_PIPELINE_BIND_POINT_COMPUTE, // pipelineBindPoint
 	    r->compute.clear.pipeline);     // pipeline
 
 	vk->vkCmdBindDescriptorSets(               //
-	    r->cmd,                                //
+	    r->frame->cmd,                                //
 	    VK_PIPELINE_BIND_POINT_COMPUTE,        // pipelineBindPoint
 	    r->compute.distortion.pipeline_layout, // layout
 	    0,                                     // firstSet
@@ -790,11 +809,7 @@ render_compute_clear(struct render_compute *render,
 	calc_dispatch_dims_views(views, render->r->view_count, &w, &h);
 	assert(w != 0 && h != 0);
 
-	vk->vkCmdDispatch(  //
-	    r->cmd,         //
-	    w,              // groupCountX
-	    h,              // groupCountY
-	    r->view_count); // groupCountZ
+	dispatch(render, "clear", w, h, r->view_count);
 
 	VkImageMemoryBarrier memoryBarrier = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -809,7 +824,7 @@ render_compute_clear(struct render_compute *render,
 	};
 
 	vk->vkCmdPipelineBarrier(                 //
-	    r->cmd,                               //
+	    r->frame->cmd,                               //
 	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, //
 	    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,    //
 	    0,                                    //

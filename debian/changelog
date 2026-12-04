@@ -1,3 +1,10 @@
+monado-xr (25.0.0+xr34) unstable; urgency=medium
+
+  * Integrate Lumen Direct scan scheduling and retain physical controller input
+    independent of pose calibration in the SteamVR driver.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 15:20:18 +0800
+
 monado-xr (25.0.0+xr33) unstable; urgency=medium
 
   * Publish physical controller Home to the shell in controller-only sessions.
@@ -9,6 +16,92 @@ monado-xr (25.0.0+xr32) unstable; urgency=medium
   * Keep physical buttons available without controller aim calibration.
 
  -- bits <bigbits@hackx.cc>  Mon, 30 Nov 2026 14:54:03 +0800
+
+monado-xr (25.0.0+xr32~lumen14) unstable; urgency=medium
+
+  * Acquire the Direct scan image before waiting for the planned wake.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 14:30:26 +0800
+
+monado-xr (25.0.0+xr32~lumen13) unstable; urgency=medium
+
+  * Sleep to the Direct pose deadline and report latch and timer overshoot.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 11:31:42 +0800
+
+monado-xr (25.0.0+xr32~lumen12) unstable; urgency=medium
+
+  * Request the realtime Vulkan queue on the privileged Direct path.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 23:56:09 +0800
+
+monado-xr (25.0.0+xr32~lumen11) unstable; urgency=medium
+
+  * Schedule and lock the Direct VBlank event worker on realtime sessions.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 23:49:17 +0800
+
+monado-xr (25.0.0+xr32~lumen10) unstable; urgency=medium
+
+  * Route native VR700 controller haptics to the session UART owner.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 23:14:42 +0800
+
+monado-xr (25.0.0+xr32~lumen9) unstable; urgency=medium
+
+  * Keep controller input live when a newer packet carries an older SDK measurement.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 22:50:35 +0800
+
+monado-xr (25.0.0+xr32~lumen8) unstable; urgency=medium
+
+  * Pace late Direct FIFO wakes and expose opaque sessions and isolated replay input.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 17:09:01 +0800
+
+monado-xr (25.0.0+xr32~lumen7) unstable; urgency=medium
+
+  * Read the freshness clock after sampling the authenticated controller receiver.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 22:52:29 +0800
+
+monado-xr (25.0.0+xr32~lumen6) unstable; urgency=medium
+
+  * Forward physical controller buttons, grip and thumbsticks to Direct sessions.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 22:46:53 +0800
+
+monado-xr (25.0.0+xr32~lumen5) unstable; urgency=medium
+
+  * Expose fresh physical grip and aim together with the late scanout overlay.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 22:26:42 +0800
+
+monado-xr (25.0.0+xr32~lumen4) unstable; urgency=medium
+
+  * Allow a fresh tracker sample after recording a scene strip without a second pacing wait.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 15:39:35 +0800
+
+monado-xr (25.0.0+xr32~lumen3) unstable; urgency=medium
+
+  * Schedule independent late-warp scans against the physical display clock.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 15:29:35 +0800
+
+monado-xr (25.0.0+xr32~lumen2) unstable; urgency=medium
+
+  * Expose retired scanout, physical timing and retained inputs for optional ATW.
+
+ -- bits <bigbits@hackx.cc>  Wed, 02 Dec 2026 15:00:20 +0800
+
+monado-xr (25.0.0+xr32~lumen1) unstable; urgency=medium
+
+  * Package the native OpenXR IPC runtime, service library, headset driver and
+    direct Vulkan compositor alongside the SteamVR provider.
+  * Select the runtime per client and leave the installed runtime selector alone.
+
+ -- bits <bigbits@hackx.cc>  Mon, 30 Nov 2026 13:08:36 +0800
 
 monado-xr (25.0.0+xr31) unstable; urgency=medium
 

@@ -291,7 +291,7 @@ impl Renderer {
             )?;
             let camera = self.camera.as_mut().context("camera renderer missing")?;
             camera.set_visible(true);
-            camera.prepare(self.cmd)?;
+            camera.prepare(self.cmd, 0)?;
             camera.update_projection(views)?;
             let active = camera.active();
             for eye in 0..2 {

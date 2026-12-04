@@ -89,6 +89,7 @@ struct vk_bundle
 	 *
 	 * Should not be used directly, @see main_queue, graphics_queue, encode_queue
 	 */
+	uint32_t initialized_queue_mutexes;
 	struct vk_bundle_queue queues[VK_BUNDLE_MAX_QUEUES];
 
 	/*!
@@ -187,6 +188,10 @@ struct vk_bundle
 		//! Valid bits in the queue selected.
 		uint32_t timestamp_valid_bits;
 
+		bool sampler_anisotropy;
+		bool dual_src_blend;
+		bool direct_density_map;
+
 		//! Were timeline semaphore requested, available, and enabled?
 		bool timeline_semaphore;
 
@@ -195,6 +200,7 @@ struct vk_bundle
 
 		//! Was KHR_present_wait requested, available, and enabled?
 		bool present_wait;
+		bool swapchain_maintenance1;
 
 		//! Was KHR_video_maintenance1 requested, available, and enabled?
 		bool video_maintenance_1;
@@ -857,6 +863,8 @@ vk_select_physical_device(struct vk_bundle *vk, int forced_index);
  */
 struct vk_device_features
 {
+	bool sampler_anisotropy;
+	bool dual_src_blend;
 	bool shader_image_gather_extended;
 	bool shader_storage_image_write_without_format;
 	bool null_descriptor;
@@ -865,6 +873,7 @@ struct vk_device_features
 	bool ext_fmt_resolve;
 	bool storage_buffer_8bit_access;
 	bool present_wait;
+	bool swapchain_maintenance1;
 	bool video_maintenance_1;
 };
 
@@ -872,13 +881,12 @@ struct vk_device_features
  * Creates a VkDevice and initialises the VkQueue.
  *
  * The @p vk_bundle must have been zero initialized, have the instance functions
- * loaded and a valid instance.
+ * loaded and a selected physical device.
  *
  * @ingroup aux_vk
  */
 XRT_CHECK_RESULT VkResult
 vk_create_device(struct vk_bundle *vk,
-                 int forced_index,
                  bool only_compute,
                  VkQueueGlobalPriorityEXT global_priority,
                  struct u_extension_list *required_device_ext_list,

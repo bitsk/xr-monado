@@ -28,3 +28,25 @@ Description: XROS OpenXR runtime camera environment blending
  Provides explicit Vulkan2 stereo passthrough from the existing device owner.
  Applications use OpenXR alpha environment blending without camera access code.
  Installation does not activate the layer or change camera ownership.
+
+Package: xr-monado-native-runtime
+Architecture: arm64
+Depends: xr-monado-direct (= ${binary:Version}) | xr-monado-native-service (= ${binary:Version}), ${misc:Depends}, ${shlibs:Depends}
+Description: Device-scoped native OpenXR runtime
+ Provides Monado's OpenXR runtime manifest and IPC client library. The session
+ owner selects this runtime for its clients using XR_RUNTIME_JSON.
+
+Package: xr-monado-native-service
+Architecture: arm64
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: Native Monado IPC service and Vulkan compositor for XR
+ Hosts the tracked headset and direct Vulkan display compositor. The session
+ owner starts the service and controls display ownership.
+
+Package: xr-monado-direct
+Architecture: arm64
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Breaks: xr-shell-direct (<< 0.3.28+lumen9)
+Description: In-process Vulkan display and tracking provider for Vultra-Direct
+ Exposes a paced Vulkan display target and late head poses to the desktop scene
+ renderer. The package contains the direct provider library and its C header.

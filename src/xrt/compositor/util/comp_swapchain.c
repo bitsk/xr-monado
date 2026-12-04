@@ -23,8 +23,6 @@
 
 #include "util/comp_swapchain.h"
 
-#include "util/comp_swapchain.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -68,9 +66,8 @@ swapchain_inc_image_use(struct xrt_swapchain *xsc, uint32_t index)
 
 	SWAPCHAIN_TRACE_BEGIN(swapchain_inc_image_use);
 
-	VK_TRACE(sc->vk, "%p INC_IMAGE %d (use %d)", (void *)sc, index, sc->images[index].use_count);
-
 	os_mutex_lock(&sc->images[index].use_mutex);
+	VK_TRACE(sc->vk, "%p INC_IMAGE %d (use %d)", (void *)sc, index, sc->images[index].use_count);
 	sc->images[index].use_count++;
 	os_mutex_unlock(&sc->images[index].use_mutex);
 
@@ -86,15 +83,13 @@ swapchain_dec_image_use(struct xrt_swapchain *xsc, uint32_t index)
 
 	SWAPCHAIN_TRACE_BEGIN(swapchain_dec_image_use);
 
-	VK_TRACE(sc->vk, "%p DEC_IMAGE %d (use %d)", (void *)sc, index, sc->images[index].use_count);
-
 	os_mutex_lock(&sc->images[index].use_mutex);
+	VK_TRACE(sc->vk, "%p DEC_IMAGE %d (use %d)", (void *)sc, index, sc->images[index].use_count);
 
 	assert(sc->images[index].use_count > 0 && "use count already 0");
 
 	sc->images[index].use_count--;
 	if (sc->images[index].use_count == 0) {
-		os_mutex_unlock(&sc->images[index].use_mutex);
 		pthread_cond_broadcast(&sc->images[index].use_cond);
 	}
 
@@ -112,90 +107,32 @@ swapchain_wait_image(struct xrt_swapchain *xsc, int64_t timeout_ns, uint32_t ind
 
 	SWAPCHAIN_TRACE_BEGIN(swapchain_wait_image);
 
-	VK_TRACE(sc->vk, "%p WAIT_IMAGE %d (use %d)", (void *)sc, index, sc->images[index].use_count);
-
-	os_mutex_lock(&sc->images[index].use_mutex);
-
-	if (sc->images[index].use_count == 0) {
-		VK_TRACE(sc->vk, "%p WAIT_IMAGE %d: NO WAIT", (void *)sc, index);
-		os_mutex_unlock(&sc->images[index].use_mutex);
-		SWAPCHAIN_TRACE_END(swapchain_wait_image);
-		return XRT_SUCCESS;
-	}
-
-	// on windows pthread_cond_timedwait can not be used with monotonic time
-	int64_t start_wait_rt = os_realtime_get_ns();
-
-	int64_t end_wait_rt;
-	// don't wrap on big or indefinite timeout
-	if (start_wait_rt > INT64_MAX - timeout_ns) {
-		end_wait_rt = INT64_MAX;
-	} else {
-		end_wait_rt = start_wait_rt + timeout_ns;
-	}
-
-	struct timespec spec;
-	os_ns_to_timespec(end_wait_rt, &spec);
-
-	VK_TRACE(sc->vk, "%p WAIT_IMAGE %d (use %d) start wait at: %" PRIu64 " (timeout at %" PRIu64 ")", (void *)sc,
-	         index, sc->images[index].use_count, start_wait_rt, end_wait_rt);
-
-	int ret = 0;
-	while (sc->images[index].use_count > 0) {
-		// use pthread_cond_timedwait to implement timeout behavior
-		ret = pthread_cond_timedwait(&sc->images[index].use_cond, &sc->images[index].use_mutex.mutex, &spec);
-
-		int64_t now_rt = os_realtime_get_ns();
-		double diff = time_ns_to_ms_f(now_rt - start_wait_rt);
-
-		if (ret == 0) {
-
-			if (sc->images[index].use_count == 0) {
-				// image became available within timeout limits
-				VK_TRACE(sc->vk, "%p WAIT_IMAGE %d: success at %" PRIu64 " after %fms", (void *)sc,
-				         index, now_rt, diff);
-				os_mutex_unlock(&sc->images[index].use_mutex);
-				SWAPCHAIN_TRACE_END(swapchain_wait_image);
-				return XRT_SUCCESS;
+	struct comp_swapchain_image *img = &sc->images[index];
+	os_mutex_lock(&img->use_mutex);
+	xrt_result_t ret = XRT_SUCCESS;
+	if (img->use_count > 0 && timeout_ns <= 0) {
+		ret = XRT_TIMEOUT;
+	} else if (img->use_count > 0) {
+		// pthread condition variables use the realtime clock by default.
+		int64_t now = os_realtime_get_ns();
+		struct timespec deadline;
+		os_ns_to_timespec(now > INT64_MAX - timeout_ns ? INT64_MAX : now + timeout_ns, &deadline);
+		while (img->use_count > 0) {
+			int err = pthread_cond_timedwait(&img->use_cond, &img->use_mutex.mutex, &deadline);
+			if (err == ETIMEDOUT) {
+				ret = img->use_count == 0 ? XRT_SUCCESS : XRT_TIMEOUT;
+				break;
 			}
-			// cond got signaled but image is still in use, continue waiting
-			VK_TRACE(sc->vk, "%p WAIT_IMAGE %d: woken at %" PRIu64 " after %fms but still (%d use)",
-			         (void *)sc, index, now_rt, diff, sc->images[index].use_count);
-			continue;
-		}
-
-		if (ret == ETIMEDOUT) {
-			VK_TRACE(sc->vk, "%p WAIT_IMAGE %d (use %d): timeout at %" PRIu64 " after %fms", (void *)sc,
-			         index, sc->images[index].use_count, now_rt, diff);
-
-			if (now_rt >= end_wait_rt) {
-				// image did not become available within timeout limits
-				VK_TRACE(sc->vk, "%p WAIT_IMAGE %d (use %d): timeout (%" PRIu64 " > %" PRIu64 ")",
-				         (void *)sc, index, sc->images[index].use_count, now_rt, end_wait_rt);
-				os_mutex_unlock(&sc->images[index].use_mutex);
-				SWAPCHAIN_TRACE_END(swapchain_wait_image);
-				return XRT_TIMEOUT;
+			if (err != 0) {
+				VK_ERROR(sc->vk, "Waiting for swapchain image %u failed: %d", index, err);
+				ret = XRT_ERROR_VULKAN;
+				break;
 			}
-			// spurious cond wakeup
-			VK_TRACE(sc->vk, "%p WAIT_IMAGE %d (use %d): spurious timeout at %" PRIu64 " (%fms to timeout)",
-			         (void *)sc, index, sc->images[index].use_count, now_rt,
-			         time_ns_to_ms_f(end_wait_rt - now_rt));
-			continue;
 		}
-
-		// if no other case applied
-		VK_TRACE(sc->vk, "%p WAIT_IMAGE %d: condition variable error %d", (void *)sc, index, ret);
-		os_mutex_unlock(&sc->images[index].use_mutex);
-		SWAPCHAIN_TRACE_END(swapchain_wait_image);
-		return XRT_ERROR_VULKAN;
 	}
-
-	VK_TRACE(sc->vk, "%p WAIT_IMAGE %d: became available before spurious wakeup %d", (void *)sc, index, ret);
-
-	os_mutex_unlock(&sc->images[index].use_mutex);
+	os_mutex_unlock(&img->use_mutex);
 	SWAPCHAIN_TRACE_END(swapchain_wait_image);
-
-	return XRT_SUCCESS;
+	return ret;
 }
 
 static xrt_result_t
@@ -277,16 +214,7 @@ image_view_array_cleanup(struct vk_bundle *vk, size_t array_size, VkImageView **
 static void
 image_cleanup(struct vk_bundle *vk, struct comp_swapchain_image *image)
 {
-	/*
-	 * This makes sure that any pending command buffer has completed and all
-	 * resources referred by it can now be manipulated. This make sure that
-	 * validation doesn't complain. This is done during image destruction so
-	 * isn't time critical.
-	 */
-	vk_queue_lock(vk->main_queue);
-	vk->vkDeviceWaitIdle(vk->device);
-	vk_queue_unlock(vk->main_queue);
-
+	// Frame slots hold these views until the GPU submission fence retires.
 	// The field array_size is shared, only reset once both are freed.
 	image_view_array_cleanup(vk, image->array_size, &image->views.alpha);
 	image_view_array_cleanup(vk, image->array_size, &image->views.no_alpha);

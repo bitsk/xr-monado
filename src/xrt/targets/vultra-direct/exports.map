@@ -1,0 +1,1 @@
+{ global: vultra_direct_*; local: *; };

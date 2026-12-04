@@ -79,7 +79,8 @@ template<class H,class T> static std::shared_ptr<T> find(const std::unordered_ma
 }
 static bool enabled(const std::shared_ptr<Instance> &i,XrSystemId system) {
     if(!i->enabled) return false;
-    XrSystemProperties p{XR_TYPE_SYSTEM_PROPERTIES};
+    XrSystemProperties p{};
+    p.type = XR_TYPE_SYSTEM_PROPERTIES;
     if(XR_FAILED(i->GetSystemProperties(i->handle,system,&p)) || p.graphicsProperties.maxLayerCount<2) return false;
     uint32_t n=0;
     if(XR_FAILED(i->EnumerateEnvironmentBlendModes(i->handle,system,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,0,&n,nullptr)))return false;
@@ -123,12 +124,14 @@ static XrResult XRAPI_CALL create_vk_instance(XrInstance instance,const XrVulkan
 #define XR_TRY(expr) do {auto result=(expr); if(XR_FAILED(result)) return result;} while(0)
 static XrResult initialize(Session &s,const XrGraphicsBindingVulkanKHR &binding,XrSystemId system) {
     auto &i=*s.i;
-    XrSystemProperties p{XR_TYPE_SYSTEM_PROPERTIES};
+    XrSystemProperties p{};
+    p.type = XR_TYPE_SYSTEM_PROPERTIES;
     XR_TRY(i.GetSystemProperties(i.handle,system,&p)); s.layer_limit=p.graphicsProperties.maxLayerCount-1;
     uint32_t n=0;
     XR_TRY(i.EnumerateViewConfigurationViews(i.handle,system,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,0,&n,nullptr));
     if(n!=2) return XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
-    XrViewConfigurationView views[2]={{XR_TYPE_VIEW_CONFIGURATION_VIEW},{XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+    XrViewConfigurationView views[2]{};
+    for (auto &view : views) view.type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
     XR_TRY(i.EnumerateViewConfigurationViews(i.handle,system,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,2,&n,views));
     XR_TRY(i.EnumerateSwapchainFormats(s.handle,0,&n,nullptr));
     std::vector<int64_t> formats(n); XR_TRY(i.EnumerateSwapchainFormats(s.handle,n,&n,formats.data()));
@@ -140,17 +143,20 @@ static XrResult initialize(Session &s,const XrGraphicsBindingVulkanKHR &binding,
         reinterpret_cast<uint64_t>(binding.physicalDevice),reinterpret_cast<uint64_t>(binding.device),
         binding.queueFamilyIndex,binding.queueIndex,static_cast<int32_t>(format));
     if(!s.camera) return XR_ERROR_INITIALIZATION_FAILED;
-    XrReferenceSpaceCreateInfo reference{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    XrReferenceSpaceCreateInfo reference{};
+    reference.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
     reference.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_LOCAL;reference.poseInReferenceSpace.orientation.w=1;
     XR_TRY(i.CreateReferenceSpace(s.handle,&reference,&s.space));
     for(size_t eye=0;eye<2;++eye) {
         auto &c=s.chains[eye]; c.width=views[eye].recommendedImageRectWidth;c.height=views[eye].recommendedImageRectHeight;
-        XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        XrSwapchainCreateInfo ci{};
+        ci.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
         ci.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;ci.format=format;ci.sampleCount=1;
         ci.width=c.width;ci.height=c.height;ci.faceCount=ci.arraySize=ci.mipCount=1;
         XR_TRY(i.CreateSwapchain(s.handle,&ci,&c.handle));
         XR_TRY(i.EnumerateSwapchainImages(c.handle,0,&n,nullptr));
-        std::vector<XrSwapchainImageVulkanKHR> images(n,{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+        std::vector<XrSwapchainImageVulkanKHR> images(n);
+        for (auto &image : images) image.type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
         XR_TRY(i.EnumerateSwapchainImages(c.handle,n,&n,reinterpret_cast<XrSwapchainImageBaseHeader *>(images.data())));
         for(auto &image:images) {
             auto target=xros_camera_add_image(s.camera,(uint64_t)image.image,static_cast<int32_t>(format),c.width,c.height);
@@ -197,7 +203,9 @@ static std::array<Eye,2> pack(const XrView (&views)[2]) {
     return out;
 }
 static XrResult locate(Session &s,XrTime time,XrView (&views)[2],XrViewState &state) {
-    XrViewLocateInfo info{XR_TYPE_VIEW_LOCATE_INFO};info.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    XrViewLocateInfo info{};
+    info.type = XR_TYPE_VIEW_LOCATE_INFO;
+    info.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     info.displayTime=time;info.space=s.space;uint32_t n=0;
     auto r=s.i->LocateViews(s.handle,&info,&state,2,&n,views);
     return XR_SUCCEEDED(r) && n!=2?XR_ERROR_RUNTIME_FAILURE:r;
@@ -209,7 +217,8 @@ struct Acquired {
     XrResult release() {
         XrResult result=XR_SUCCESS;
         for(size_t eye=0;eye<2;++eye) if(waited[eye]) {
-            XrSwapchainImageReleaseInfo info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            XrSwapchainImageReleaseInfo info{};
+            info.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
             auto r=s.i->ReleaseSwapchainImage(s.chains[eye].handle,&info);
             waited[eye]=false;if(XR_FAILED(r))result=r;
         }
@@ -229,7 +238,10 @@ static XrResult XRAPI_CALL end_frame(XrSession session,const XrFrameEndInfo *inf
     // The history is stamped with converted CLOCK_MONOTONIC, never predicted display time.
     if(i.ConvertTimespecTimeToTimeKHR && s->stereo) {
         timespec now{};clock_gettime(CLOCK_MONOTONIC,&now);XrTime time=0;
-        XrView v[2]={{XR_TYPE_VIEW},{XR_TYPE_VIEW}};XrViewState state{XR_TYPE_VIEW_STATE};
+        XrView v[2]{};
+        for (auto &view : v) view.type = XR_TYPE_VIEW;
+        XrViewState state{};
+        state.type = XR_TYPE_VIEW_STATE;
         if(XR_SUCCEEDED(i.ConvertTimespecTimeToTimeKHR(i.handle,&now,&time)) && XR_SUCCEEDED(locate(*s,time,v,state))) {
             if(s->reset_at && time>=s->reset_at) {xros_camera_reset(s->camera);s->reset_at=0;}
             // A predicted frame can cross the recenter boundary before "now".
@@ -248,7 +260,10 @@ static XrResult XRAPI_CALL end_frame(XrSession session,const XrFrameEndInfo *inf
     // A zero-layer frame means render nothing, including our background.
     if(info->layerCount==0) {xros_camera_idle(s->camera);return i.EndFrame(session,&frame);}
     if(!info->layers) return XR_ERROR_VALIDATION_FAILURE;
-    XrView views[2]={{XR_TYPE_VIEW},{XR_TYPE_VIEW}};XrViewState state{XR_TYPE_VIEW_STATE};
+    XrView views[2]{};
+    for (auto &view : views) view.type = XR_TYPE_VIEW;
+    XrViewState state{};
+    state.type = XR_TYPE_VIEW_STATE;
     XR_TRY(locate(*s,info->displayTime,views,state));
     const auto valid=XR_VIEW_STATE_ORIENTATION_VALID_BIT|XR_VIEW_STATE_POSITION_VALID_BIT;
     if((state.viewStateFlags&valid)!=valid) {
@@ -257,10 +272,13 @@ static XrResult XRAPI_CALL end_frame(XrSession session,const XrFrameEndInfo *inf
     std::array<uint32_t,2> indices{};Acquired acquired{*s};
     for(size_t eye=0;eye<2;++eye) {
         auto &c=s->chains[eye];uint32_t index=0;
-        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageAcquireInfo ai{};
+        ai.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
         auto r=i.AcquireSwapchainImage(c.handle,&ai,&index);
         if(XR_FAILED(r)){s->failed=true;return r;}
-        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};wi.timeout=XR_INFINITE_DURATION;
+        XrSwapchainImageWaitInfo wi{};
+        wi.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO;
+        wi.timeout=XR_INFINITE_DURATION;
         r=i.WaitSwapchainImage(c.handle,&wi);
         if(r!=XR_SUCCESS){s->failed=true;return XR_FAILED(r)?r:XR_ERROR_RUNTIME_FAILURE;}
         acquired.waited[eye]=true;
@@ -270,12 +288,14 @@ static XrResult XRAPI_CALL end_frame(XrSession session,const XrFrameEndInfo *inf
     auto eyes=pack(views);auto active=xros_camera_render(s->camera,indices[0],indices[1],eyes.data());
     if(active<0){s->failed=true;return XR_ERROR_RUNTIME_FAILURE;}
     auto release=acquired.release();if(XR_FAILED(release)){s->failed=true;return release;}
-    XrCompositionLayerProjectionView pv[2]={{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+    XrCompositionLayerProjectionView pv[2]{};
+    for (auto &view : pv) view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
     for(size_t eye=0;eye<2;++eye) {
         const auto &c=s->chains[eye];pv[eye].pose=views[eye].pose;pv[eye].fov=views[eye].fov;
         pv[eye].subImage.swapchain=c.handle;pv[eye].subImage.imageRect.extent={static_cast<int32_t>(c.width),static_cast<int32_t>(c.height)};
     }
-    XrCompositionLayerProjection background{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjection background{};
+    background.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
     background.space=s->space;background.viewCount=2;background.views=pv;
     std::vector<const XrCompositionLayerBaseHeader *> layers;
     layers.reserve(info->layerCount+1);layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&background));

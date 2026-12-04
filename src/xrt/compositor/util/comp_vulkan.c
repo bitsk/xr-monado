@@ -214,7 +214,11 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 	    .apiVersion = vk_args->required_instance_version,
 	};
 
+	const char *validation_layer = "VK_LAYER_KHRONOS_validation";
 	VkInstanceCreateInfo instance_info = {
+	    .pNext = vk_args->validation,
+	    .enabledLayerCount = vk_args->validation ? 1 : 0,
+	    .ppEnabledLayerNames = vk_args->validation ? &validation_layer : NULL,
 	    .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
 	    .pApplicationInfo = &app_info,
 	    .enabledExtensionCount = u_extension_list_get_size(instance_ext_list),
@@ -223,6 +227,7 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 
 	ret = vk->vkCreateInstance(&instance_info, NULL, &vk->instance);
 	if (ret != VK_SUCCESS) {
+		u_extension_list_destroy(&instance_ext_list);
 		VK_ERROR_RET(vk, "vkCreateInstance", "Failed to create Vulkan instance", ret);
 		return ret;
 	}
@@ -247,11 +252,16 @@ create_instance(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 		return ret;
 	}
 
+	if (vk_args->validation != NULL) {
+		PFN_vkCreateDebugUtilsMessengerEXT create = (PFN_vkCreateDebugUtilsMessengerEXT)
+		    vk->vkGetInstanceProcAddr(vk->instance, "vkCreateDebugUtilsMessengerEXT");
+		ret = create(vk->instance, vk_args->validation, NULL, vk_args->validation_messenger);
+	}
 	return ret;
 }
 
 static VkResult
-create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
+create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args, bool only_compute_queue)
 {
 	VkResult ret;
 
@@ -267,9 +277,9 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
 	    VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT,   // Default fallback.
 	};
 
-	const bool only_compute_queue = vk_args->only_compute_queue;
-
 	struct vk_device_features device_features = {
+	    .sampler_anisotropy = vk_args->direct_scene,
+	    .dual_src_blend = vk_args->direct_scene,
 	    .shader_image_gather_extended = true,
 	    .shader_storage_image_write_without_format = true,
 	    .storage_buffer_8bit_access = true,
@@ -277,6 +287,7 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
 	    .timeline_semaphore = vk_args->timeline_semaphore,
 	    .synchronization_2 = true,
 	    .present_wait = true,
+	    .swapchain_maintenance1 = true,
 	    .video_maintenance_1 = true,
 	};
 
@@ -286,11 +297,11 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
 		return ret;
 	}
 
-	// No other way then to try to see if realtime is available.
-	for (size_t i = 0; i < ARRAY_SIZE(prios); i++) {
+	// Unprivileged desktop sessions request the ordinary queue explicitly.
+	size_t first_priority = vk_args->direct_scene && !vk_args->direct_realtime ? ARRAY_SIZE(prios) - 1 : 0;
+	for (size_t i = first_priority; i < ARRAY_SIZE(prios); i++) {
 		ret = vk_create_device(                  //
 		    vk,                                  //
-		    vk_args->selected_gpu_index,         //
 		    only_compute_queue,                  // compute_only
 		    prios[i],                            // global_priority
 		    vk_args->required_device_extensions, //
@@ -305,7 +316,7 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
 		}
 
 		// Try a lower priority.
-		if (ret == VK_ERROR_NOT_PERMITTED_EXT) {
+		if (ret == VK_ERROR_NOT_PERMITTED_EXT && !vk_args->direct_realtime) {
 			continue;
 		}
 
@@ -363,7 +374,22 @@ comp_vulkan_init_bundle(struct vk_bundle *vk,
 		return false;
 	}
 
-	ret = create_device(vk, vk_args);
+	ret = vk_select_physical_device(vk, vk_args->selected_gpu_index);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR_RET(vk, "vk_select_physical_device", "Failed to select compositor GPU.", ret);
+		return false;
+	}
+
+	bool only_compute = vk_args->only_compute_queue;
+	if (vk_args->direct_display && only_compute) {
+		VkPhysicalDeviceProperties properties;
+		vk->vkGetPhysicalDeviceProperties(vk->physical_device, &properties);
+		if (properties.vendorID == 0x5143 && properties.deviceID == 0x06050002) {
+			only_compute = false;
+		}
+	}
+	vk_res->only_compute_queue = only_compute;
+	ret = create_device(vk, vk_args, only_compute);
 	if (ret != VK_SUCCESS) {
 		// Error already reported.
 		return false;

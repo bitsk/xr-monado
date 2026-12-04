@@ -2,8 +2,8 @@
 #pragma once
 #include "qiyu_hmd_profile.h"
 #include "xr_input_switch.hpp"
-#include <xr/controller/a081_controller_pose_wire.h>
-#include <xr/device/a081_controller_haptics.h>
+#include "qiyu_controller_sample.hpp"
+#include <xr/device/a081_haptic_client.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -23,25 +23,11 @@
  * never predicts, fabricates controller coordinates, or reuses stale poses.
  */
 class A081ControllerPosePair {
-    struct Sample {
-        a081_controller_pose_packet packet{};
-        uint64_t received_ns = 0;
-    };
+    using Sample = qiyu::Sample;
 public:
-    struct Inputs {
-        bool face0_click, face0_touch, face1_click, face1_touch, system_click, joystick_click, joystick_touch;
-        float joystick_x, joystick_y, trigger_value;
-        bool trigger_touch;
-        float grip_value;
-        bool grip_touch;
-    };
+    using Inputs = qiyu::Inputs;
 private:
     bool vr700 = false;
-    // Vendor bits in a081_controller_pose_packet.controls, from right-hand
-    // presses; face0 is A/X, face1 B/Y. Full travel is index 9, middle 10.
-    static constexpr uint32_t button_face0 = 0x10, button_face1 = 0x20, button_system = 0x40, button_joystick = 0x80;
-    static constexpr uint32_t touch_joystick = 1, touch_trigger = 2, touch_face1 = 4, touch_face0 = 8;
-    static constexpr float trigger_full = 9, grip_full = 10;
     class Device final : public vr::ITrackedDeviceServerDriver {
     public:
         Device(A081ControllerPosePair &owner, unsigned hand) : owner(owner), hand(hand) {}
@@ -238,17 +224,8 @@ public:
             event.fDurationSeconds * 1000.f, float(A081_HAPTIC_MIN_MS), float(A081_HAPTIC_MAX_MS)))) : 0;
         // Ignore redundant idle requests; SaberV occasionally submits zero amplitude.
         if (!strength && now >= haptic_until[hand]) return true;
-        if (haptic_fd < 0) {
-            struct stat info{};
-            if (lstat(haptic_address.sun_path, &info) || !S_ISSOCK(info.st_mode) || info.st_uid != 0 ||
-                (info.st_mode & 0007)) return true;
-            haptic_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-            if (haptic_fd < 0) return true;
-        }
-        const a081_haptic_request request{now, A081_HAPTIC_MAGIC, uint16_t(duration),
-                                          uint8_t(hand), uint8_t(strength)};
-        if (sendto(haptic_fd, &request, sizeof(request), MSG_DONTWAIT | MSG_NOSIGNAL,
-                   reinterpret_cast<const sockaddr *>(&haptic_address), sizeof(haptic_address)) == sizeof(request)) {
+        if (xr_device::haptic_pulse(haptic_address.sun_path, unsigned(hand), event.fAmplitude,
+                                   int64_t(duration) * 1000000)) {
             haptic_until[hand] = strength ? now + uint64_t(duration) * 1000000 : 0;
             ovrd_log("A081_HAPTIC_REQUEST hand=%s strength=%u duration_ms=%u\n",
                      hand ? "right" : "left", strength, duration);
@@ -261,8 +238,6 @@ public:
         close_source();
         left.Deactivate(); right.Deactivate();
         path[0] = '\0'; retry_ns = 0;
-        if (haptic_fd >= 0) close(haptic_fd);
-        haptic_fd = -1;
         haptic_address = {};
         haptic_until[0] = haptic_until[1] = 0;
     }
@@ -304,63 +279,14 @@ public:
     }
     Inputs inputs(unsigned hand)
     {
-        Inputs v{};
-        Sample sample;
-        { std::lock_guard<std::mutex> lock(mutex); sample = samples[hand]; }
-        const auto &p = sample.packet;
-        uint64_t now = os_monotonic_get_ns();
-        if (!sample.received_ns || now < sample.received_ns ||
-            now - sample.received_ns >= A081_CONTROLLER_POSE_MAX_AGE_NS || !(p.flags & A081_CONTROLLER_CONTROLS_VALID))
-            return v;
-        const uint32_t mask = A081_CONTROLLER_CONTROLS_MASK(p.controls);
-        if ((mask & A081_CONTROLLER_CONTROLS_MODE1) == A081_CONTROLLER_CONTROLS_MODE1) {
-            const uint32_t buttons = A081_CONTROLLER_CONTROLS_BUTTONS(p.controls);
-            const uint32_t touch = A081_CONTROLLER_CONTROLS_TOUCH(p.controls);
-            v.face0_click = buttons & button_face0;
-            v.face1_click = buttons & button_face1;
-            v.joystick_click = buttons & button_joystick;
-            v.system_click = buttons & button_system;
-            v.face0_touch = v.face0_click || (touch & touch_face0);
-            v.face1_touch = v.face1_click || (touch & touch_face1);
-            v.joystick_touch = v.joystick_click || (touch & touch_joystick);
-            v.trigger_value = std::fmin(1.f, A081_CONTROLLER_CONTROLS_INDEX(p.controls) / trigger_full);
-            v.trigger_touch = v.trigger_value > 0 || (touch & touch_trigger);
-            v.grip_value = std::fmin(1.f, A081_CONTROLLER_CONTROLS_MIDDLE(p.controls) / grip_full);
-            v.grip_touch = v.grip_value > 0;
-        }
-        if (mask & A081_CONTROLLER_CONTROLS_JOYSTICK) {
-            const auto axis = [](uint32_t raw) {
-                const float value = int8_t(uint8_t(raw)) / 127.f;
-                return std::fabs(value) < .04f ? 0.f : std::fmax(-1.f, std::fmin(1.f, value));
-            };
-            v.joystick_x = axis(p.joystick >> 8);
-            v.joystick_y = axis(p.joystick);
-            v.joystick_touch = v.joystick_touch || v.joystick_x != 0 || v.joystick_y != 0;
-        }
-        return v;
+        std::lock_guard<std::mutex> lock(mutex);
+        return qiyu::inputs(samples[hand], os_monotonic_get_ns());
     }
 private:
     bool consume(const a081_controller_pose_packet &p, uint64_t now)
     {
-        if (p.magic != A081_CONTROLLER_POSE_MAGIC || p.version != A081_CONTROLLER_POSE_VERSION ||
-            p.bytes != sizeof(p) || p.hand > 1 || !p.session_id || !p.sequence ||
-            (p.flags & ~A081_CONTROLLER_POSE_KNOWN_FLAGS) ||
-            (p.controls & 0xe0f0000fu) || (p.joystick & 0xffff0000u) ||
-            p.coordinate_profile > A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW ||
-            !p.send_monotonic_ns || p.send_monotonic_ns > now ||
-            now - p.send_monotonic_ns >= A081_CONTROLLER_POSE_MAX_AGE_NS || !std::isfinite(p.confidence)) return false;
-        for (float v : p.position) if (!std::isfinite(v)) return false;
-        for (float v : p.orientation_xyzw) if (!std::isfinite(v)) return false;
-        if ((p.flags & A081_CONTROLLER_CLOCK_VALID) && (!p.sample_monotonic_ns ||
-            p.sample_monotonic_ns > p.send_monotonic_ns)) return false;
         std::lock_guard<std::mutex> lock(mutex);
-        Sample &s = samples[p.hand];
-        if ((session && session != p.session_id) || p.sequence <= s.packet.sequence ||
-            ((p.flags & A081_CONTROLLER_CLOCK_VALID) && (s.packet.flags & A081_CONTROLLER_CLOCK_VALID) &&
-             p.sample_monotonic_ns < s.packet.sample_monotonic_ns)) return false;
-        session = p.session_id;
-        s.packet = p; s.received_ns = now;
-        return true;
+        return qiyu::consume_packet(samples, session, p, now) == nullptr;
     }
 public:
     vr::DriverPose_t pose(unsigned hand)
@@ -380,13 +306,7 @@ public:
             now - p.send_monotonic_ns >= A081_CONTROLLER_POSE_MAX_AGE_NS) return out;
         out.deviceIsConnected = p.flags & A081_CONTROLLER_CONNECTED;
         out.result = vr::TrackingResult_Running_OutOfRange;
-        float norm = 0;
-        for (float v : p.orientation_xyzw) norm += v * v;
-        bool valid = (p.flags & A081_CONTROLLER_POSE_REQUIRED_FLAGS) == A081_CONTROLLER_POSE_REQUIRED_FLAGS &&
-            p.coordinate_profile == A081_CONTROLLER_PROFILE_OPENVR_HEAD_RAW && p.confidence >= .1f &&
-            p.sample_monotonic_ns && p.sample_monotonic_ns <= now &&
-            now - p.sample_monotonic_ns < A081_CONTROLLER_POSE_MAX_AGE_NS && std::fabs(norm - 1.f) < .01f;
-        if (!valid) return out;
+        if (!qiyu::tracked_pose(sample, now)) return out;
         out.poseIsValid = true;
         out.result = vr::TrackingResult_Running_OK;
         out.poseTimeOffset = -double(now - p.sample_monotonic_ns) / 1e9;
@@ -399,7 +319,7 @@ private:
     std::mutex mutex;
     Sample samples[2]{};
     uint64_t session = 0, retry_ns = 0;
-    int fd = -1, haptic_fd = -1;
+    int fd = -1;
     sockaddr_un haptic_address{};
     uint64_t haptic_until[2]{};
     XRInputSwitch physical_input;

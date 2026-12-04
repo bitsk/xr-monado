@@ -29,6 +29,8 @@ spirv_shaders(
 	1.0 # Currently targeting Vulkan 1.0
 	SOURCES
 	${SHADERS}
+	DEPENDS
+	subimage.inc.glsl
 	)
 
 # Create a custom target that depends on the shader headers.

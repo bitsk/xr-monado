@@ -12,6 +12,8 @@ add_library(
 	comp_compositor.h
 	comp_documentation.h
 	comp_main_interface.h
+	comp_direct_density.c
+	comp_direct_density.h
 	comp_renderer.c
 	comp_renderer.h
 	comp_settings.c

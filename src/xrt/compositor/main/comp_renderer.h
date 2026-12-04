@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include "xrt/vultra_direct.h"
+
 #include "xrt/xrt_compiler.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_vulkan_includes.h"
@@ -59,6 +61,37 @@ comp_renderer_destroy(struct comp_renderer **ptr_r);
  */
 XRT_CHECK_RESULT xrt_result_t
 comp_renderer_draw(struct comp_renderer *r);
+
+VkResult
+comp_direct_scanout(struct comp_renderer *r, struct vultra_direct_scanout *out);
+
+VkRenderPass
+comp_direct_controller_pass(struct comp_renderer *r);
+
+VkFramebuffer
+comp_direct_controller_target(struct comp_renderer *r, uint32_t image);
+
+VkResult
+comp_direct_overwrite_target(struct comp_renderer *r, uint32_t image, VkRenderPass *pass, VkFramebuffer *fb);
+
+uint32_t
+comp_direct_ffr_state(struct comp_renderer *r);
+
+void
+comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu);
+
+VkResult
+comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out);
+
+VkResult
+comp_direct_prepare_latch(struct comp_renderer *r);
+
+VkResult
+comp_direct_frame_present(struct comp_renderer *r, uint32_t acquire_count, const VkSemaphore *acquires,
+                          uint32_t release_count, const VkSemaphore *releases);
+
+VkResult
+comp_direct_frame_drain(struct comp_renderer *r);
 
 void
 comp_renderer_add_debug_vars(struct comp_renderer *self);

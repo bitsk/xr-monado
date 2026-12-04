@@ -57,6 +57,7 @@ set_swapchain_info(volatile struct ipc_client_state *ics,
 	ics->swapchain_data[index].height = info->height;
 	ics->swapchain_data[index].format = info->format;
 	ics->swapchain_data[index].image_count = xsc->image_count;
+	ics->swapchain_data[index].array_size = info->array_size;
 }
 
 

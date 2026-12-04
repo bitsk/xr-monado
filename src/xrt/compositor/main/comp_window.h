@@ -45,6 +45,9 @@ extern const struct comp_target_factory comp_target_factory_debug_image;
 struct comp_target *
 comp_window_xcb_create(struct comp_compositor *c);
 
+uint32_t
+comp_window_xcb_id(struct comp_target *ct);
+
 extern const struct comp_target_factory comp_target_factory_xcb;
 
 #endif // VK_USE_PLATFORM_XCB_KHR

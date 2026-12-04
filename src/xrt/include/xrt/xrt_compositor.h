@@ -963,6 +963,9 @@ struct xrt_compositor_info
 	//! Number of formats, never changes.
 	uint32_t format_count;
 
+	//! The display owner requires an external timeline point or native frame fence.
+	uint32_t requires_external_frame_sync;
+
 	/*!
 	 * Supported formats, never changes.
 	 * alignas for 32 bit client support, see @ref ipc-design

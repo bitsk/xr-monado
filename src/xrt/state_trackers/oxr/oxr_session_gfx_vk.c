@@ -141,7 +141,8 @@ oxr_session_populate_vk(struct oxr_logger *log,
 #endif
 
 	struct xrt_compositor_native *xcn = sess->xcn;
-	struct xrt_compositor_vk *xcvk = xrt_gfx_vk_provider_create( //
+	struct xrt_compositor_vk *xcvk = NULL;
+	xrt_result_t xret = xrt_gfx_vk_provider_create( //
 	    xcn,                                                     //
 	    next->instance,                                          //
 	    vkGetInstanceProcAddr,                                   //
@@ -155,10 +156,14 @@ oxr_session_populate_vk(struct oxr_logger *log,
 	    debug_utils_enabled,                                     //
 	    renderdoc_enabled,                                       //
 	    next->queueFamilyIndex,                                  //
-	    next->queueIndex);                                       //
-
-	if (xcvk == NULL) {
-		return oxr_error(log, XR_ERROR_INITIALIZATION_FAILED, "Failed to create an vk client compositor");
+	    next->queueIndex,                                        //
+	    &xcvk);
+	if (xret == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
+		return oxr_error(log, XR_ERROR_GRAPHICS_DEVICE_INVALID,
+		                 "Direct display requires an enabled external timeline semaphore or native frame fence");
+	}
+	if (xret != XRT_SUCCESS) {
+		return oxr_error(log, XR_ERROR_INITIALIZATION_FAILED, "Failed to create Vulkan client compositor: %d", xret);
 	}
 
 	sess->compositor = &xcvk->base;

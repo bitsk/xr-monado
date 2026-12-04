@@ -66,6 +66,12 @@ struct comp_target_swapchain
 	struct
 	{
 		VkSwapchainKHR handle;
+		// Acquire synchronization is indexed by the submitting renderer's fence slot.
+		struct comp_wsi_acquire {
+			VkSemaphore semaphore;
+			VkFence fence;
+			bool pending;
+		} *acquires;
 	} swapchain;
 
 	struct
@@ -99,6 +105,7 @@ struct comp_target_swapchain
 
 		//! Protected by event_thread lock.
 		uint64_t last_vblank_ns;
+		VkResult result;
 
 		//! Thread waiting on vblank_event_fence (first pixel out).
 		struct os_thread_helper event_thread;
@@ -170,6 +177,12 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
 void
 comp_target_swapchain_cleanup(struct comp_target_swapchain *cts);
 
+
+VkResult
+comp_target_swapchain_queue_present(struct comp_target_swapchain *cts,
+                                    struct vk_bundle_queue *queue,
+                                    uint32_t index,
+                                    VkPresentInfoKHR *present);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,2 @@
+usr/bin/monado-service
+usr/lib/*/libmonado-service.so.*

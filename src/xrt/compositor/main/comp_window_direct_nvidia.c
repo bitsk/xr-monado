@@ -99,7 +99,7 @@ comp_window_direct_nvidia_create(struct comp_compositor *c)
 	struct comp_window_direct_nvidia *w = U_TYPED_CALLOC(struct comp_window_direct_nvidia);
 
 	// The display timing code hasn't been tested on nVidia and may be broken.
-	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING);
+	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_USE_DISPLAY_PHASE);
 
 	w->base.base.name = "direct";
 	w->base.display = VK_NULL_HANDLE;

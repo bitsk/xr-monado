@@ -96,6 +96,29 @@ struct comp_layer_accum
 	uint32_t layer_count;
 };
 
+/*! Object and image-use references held by a submitted frame or a multi-client slot. */
+struct comp_layer_image_refs
+{
+	struct
+	{
+		struct xrt_swapchain *xsc;
+		uint32_t index;
+	} images[XRT_MAX_LAYERS * XRT_MAX_VIEWS * 2];
+	uint32_t count;
+};
+
+XRT_CHECK_RESULT xrt_result_t
+comp_layer_image_refs_add(struct comp_layer_image_refs *refs,
+                          const struct xrt_layer_data *data,
+                          struct xrt_swapchain *const *color,
+                          struct xrt_swapchain *const *depth);
+
+XRT_CHECK_RESULT xrt_result_t
+comp_layer_image_refs_hold(struct comp_layer_image_refs *refs, const struct comp_layer_accum *layers);
+
+XRT_CHECK_RESULT xrt_result_t
+comp_layer_image_refs_release(struct comp_layer_image_refs *refs);
+
 /*!
  * Reset all layer data and reset count to 0.
  *

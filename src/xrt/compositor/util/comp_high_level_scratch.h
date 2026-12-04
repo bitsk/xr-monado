@@ -48,8 +48,8 @@ struct chl_scratch
 	//! The extent used to create the images.
 	VkExtent2D extent;
 
-	//! Format requested.
-	VkFormat format;
+	//! Compute squash writes through a storage view.
+	bool use_compute;
 
 	//! Has the render pass been initialized.
 	bool render_pass_initialized;
@@ -83,7 +83,7 @@ chl_scratch_ensure(struct chl_scratch *scratch,
                    struct render_resources *rr,
                    uint32_t view_count,
                    VkExtent2D extent,
-                   const VkFormat format);
+                   bool use_compute);
 
 /*!
  * Free all Vulkan resources that this scratch has created.
@@ -163,13 +163,13 @@ struct chl_scratch_state
  * @memberof chl_scratch_state
  */
 static inline void
-chl_scratch_state_init_and_get(struct chl_scratch_state *scratch_state, struct chl_scratch *scratch)
+chl_scratch_state_init(struct chl_scratch_state *scratch_state, struct chl_scratch *scratch, uint32_t index)
 {
 	U_ZERO(scratch_state);
 
 	// Loop over all the of the images in the scratch view.
 	for (uint32_t i = 0; i < scratch->view_count; i++) {
-		comp_scratch_single_images_get(&scratch->views[i].cssi, &scratch_state->views[i].index);
+		scratch_state->views[i].index = index;
 	}
 }
 
@@ -185,9 +185,9 @@ chl_scratch_state_discard_or_done(struct chl_scratch_state *scratch_state, struc
 	// Loop over all the of the images in the scratch view.
 	for (uint32_t i = 0; i < scratch->view_count; i++) {
 		if (scratch_state->views[i].used) {
-			comp_scratch_single_images_done(&scratch->views[i].cssi);
+			comp_scratch_single_images_publish(&scratch->views[i].cssi, scratch_state->views[i].index);
 		} else {
-			comp_scratch_single_images_discard(&scratch->views[i].cssi);
+			comp_scratch_single_images_clear_debug(&scratch->views[i].cssi);
 		}
 	}
 

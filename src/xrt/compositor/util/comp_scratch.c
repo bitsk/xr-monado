@@ -21,52 +21,6 @@
 
 /*
  *
- * Helpers.
- *
- */
-
-static inline void
-fill_info(VkExtent2D extent, VkFormat srgb_format, VkFormat unorm_format, struct xrt_swapchain_create_info *out_info)
-{
-	// Must be true.
-	assert(unorm_format != VK_FORMAT_UNDEFINED);
-
-	enum xrt_swapchain_create_flags create = 0;
-
-	enum xrt_swapchain_usage_bits bits =      //
-	    XRT_SWAPCHAIN_USAGE_COLOR |           //
-	    XRT_SWAPCHAIN_USAGE_SAMPLED |         //
-	    XRT_SWAPCHAIN_USAGE_TRANSFER_SRC |    //
-	    XRT_SWAPCHAIN_USAGE_TRANSFER_DST |    //
-	    XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS; //
-
-	struct xrt_swapchain_create_info info = {
-	    .create = create,
-	    .bits = bits,
-	    .format = unorm_format,
-	    .sample_count = 1,
-	    .width = extent.width,
-	    .height = extent.height,
-	    .face_count = 1,
-	    .array_size = 1,
-	    .mip_count = 1,
-	};
-
-	if (srgb_format != VK_FORMAT_UNDEFINED) {
-		// Use format list to get good performance everywhere.
-		info.bits |= XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT;
-		info.formats[info.format_count++] = unorm_format;
-		info.formats[info.format_count++] = srgb_format;
-	} else {
-		assert(info.format_count == 0);
-	}
-
-	*out_info = info;
-}
-
-
-/*
- *
  * Indices functions
  *
  */
@@ -134,19 +88,15 @@ struct tmp
 	//! Handles retrieved.
 	xrt_graphics_buffer_handle_t handles[COMP_SCRATCH_NUM_IMAGES];
 
-	//! For automatic conversion to linear, only populated on mutable.
+	//! For sRGB sampling and color attachment rendering.
 	VkImageView srgb_views[COMP_SCRATCH_NUM_IMAGES];
 
-	//! For storage operations in compute shaders.
+	//! Optional UNORM view for storage writes.
 	VkImageView unorm_views[COMP_SCRATCH_NUM_IMAGES];
 };
 
 static inline bool
-tmp_init_and_create(struct tmp *t,
-                    struct vk_bundle *vk,
-                    const struct xrt_swapchain_create_info *info,
-                    const VkFormat srgb_format,
-                    const VkFormat unorm_format)
+tmp_init_and_create(struct tmp *t, struct vk_bundle *vk, const struct xrt_swapchain_create_info *info)
 {
 	VkResult ret;
 
@@ -160,10 +110,6 @@ tmp_init_and_create(struct tmp *t,
 	ret = vk_ic_allocate(vk, info, COMP_SCRATCH_NUM_IMAGES, &t->vkic);
 	VK_CHK_WITH_RET(ret, "vk_ic_allocate", false);
 
-	ret = vk_ic_get_handles(vk, &t->vkic, COMP_SCRATCH_NUM_IMAGES, t->handles);
-	VK_CHK_WITH_GOTO(ret, "vk_ic_get_handles", err_destroy_vkic);
-
-
 	/*
 	 * Create the image views.
 	 */
@@ -171,7 +117,7 @@ tmp_init_and_create(struct tmp *t,
 	// Base info.
 	const VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
 
-	// Both usages are common.
+	// Compute writes a linear UNORM view of the same texels.
 	const VkImageUsageFlags unorm_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
 	// Very few cards support SRGB storage.
@@ -188,25 +134,27 @@ tmp_init_and_create(struct tmp *t,
 	for (uint32_t i = 0; i < COMP_SCRATCH_NUM_IMAGES; i++) {
 		VkImage image = t->vkic.images[i].handle;
 
-		if (srgb_format != VK_FORMAT_UNDEFINED) {
-			ret = vk_create_view_usage( //
-			    vk,                     // vk_bundle
-			    image,                  // image
-			    view_type,              // type
-			    srgb_format,            // format
-			    srgb_usage,             // image_usage
-			    subresource_range,      // subresource_range
-			    &t->srgb_views[i]);     // out_image_view
-			VK_CHK_WITH_GOTO(ret, "vk_create_view_usage(srgb)", err_destroy_views);
+		ret = vk_create_view_usage( //
+		    vk,                     // vk_bundle
+		    image,                  // image
+		    view_type,              // type
+		    VK_FORMAT_R8G8B8A8_SRGB, // format
+		    srgb_usage,             // image_usage
+		    subresource_range,      // subresource_range
+		    &t->srgb_views[i]);     // out_image_view
+		VK_CHK_WITH_GOTO(ret, "vk_create_view_usage(srgb)", err_destroy_views);
 
-			VK_NAME_IMAGE_VIEW(vk, t->srgb_views[i], "comp_scratch_image_view(srgb)");
+		VK_NAME_IMAGE_VIEW(vk, t->srgb_views[i], "comp_scratch_image_view(srgb)");
+
+		if (!(info->bits & XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS)) {
+			continue;
 		}
 
 		ret = vk_create_view_usage( //
 		    vk,                     // vk_bundle
 		    image,                  // image
 		    view_type,              // type
-		    unorm_format,           // format
+		    VK_FORMAT_R8G8B8A8_UNORM, // format
 		    unorm_usage,            // image_usage
 		    subresource_range,      // subresource_range
 		    &t->unorm_views[i]);    // out_image_view
@@ -214,6 +162,9 @@ tmp_init_and_create(struct tmp *t,
 
 		VK_NAME_IMAGE_VIEW(vk, t->unorm_views[i], "comp_scratch_image_view(unorm)");
 	}
+
+	ret = vk_ic_get_handles(vk, &t->vkic, COMP_SCRATCH_NUM_IMAGES, t->handles);
+	VK_CHK_WITH_GOTO(ret, "vk_ic_get_handles", err_destroy_views);
 
 	return true;
 
@@ -223,7 +174,6 @@ err_destroy_views:
 		D(ImageView, t->unorm_views[i]);
 	}
 
-err_destroy_vkic:
 	vk_ic_destroy(vk, &t->vkic);
 
 	return false;
@@ -256,30 +206,41 @@ tmp_take(struct tmp *t,
 
 /*
  *
- * Helper single functions.
+ * Single view images.
  *
  */
 
 bool
-ensure(struct comp_scratch_single_images *cssi,
-       struct vk_bundle *vk,
-       VkExtent2D extent,
-       const VkFormat srgb_format,
-       const VkFormat unorm_format)
+comp_scratch_single_images_ensure(struct comp_scratch_single_images *cssi,
+                                  struct vk_bundle *vk,
+                                  VkExtent2D extent,
+                                  bool storage)
 {
-	if (cssi->info.width == extent.width &&      //
-	    cssi->info.height == extent.height &&    //
-	    cssi->info.formats[0] == unorm_format && //
-	    cssi->info.formats[1] == srgb_format) {  //
-		// Our work here is done!
+	const VkFormat format = storage ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
+	if (cssi->info.width == extent.width && cssi->info.height == extent.height && cssi->info.format == format) {
 		return true;
 	}
 
-	struct xrt_swapchain_create_info info = XRT_STRUCT_INIT;
-	fill_info(extent, srgb_format, unorm_format, &info);
+	// Window peek blits from this image. The debug mirror samples it.
+	struct xrt_swapchain_create_info info = {
+	    .bits = XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC,
+	    .format = format,
+	    .sample_count = 1,
+	    .width = extent.width,
+	    .height = extent.height,
+	    .face_count = 1,
+	    .array_size = 1,
+	    .mip_count = 1,
+	};
+	if (storage) {
+		info.bits |= XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS | XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT |
+		             XRT_SWAPCHAIN_USAGE_TRANSFER_DST;
+		info.formats[info.format_count++] = VK_FORMAT_R8G8B8A8_UNORM;
+		info.formats[info.format_count++] = VK_FORMAT_R8G8B8A8_SRGB;
+	}
 
 	struct tmp t; // Is initialized in function.
-	if (!tmp_init_and_create(&t, vk, &info, srgb_format, unorm_format)) {
+	if (!tmp_init_and_create(&t, vk, &info)) {
 		VK_ERROR(vk, "Failed to allocate images");
 		return false;
 	}
@@ -320,30 +281,6 @@ comp_scratch_single_images_init(struct comp_scratch_single_images *cssi)
 	}
 }
 
-bool
-comp_scratch_single_images_ensure(struct comp_scratch_single_images *cssi,
-                                  struct vk_bundle *vk,
-                                  VkExtent2D extent,
-                                  const VkFormat format)
-{
-	return ensure(cssi, vk, extent, VK_FORMAT_UNDEFINED, format);
-}
-
-/*!
- * Ensure that the scratch images are allocated and match @p extent size, and @p srgb_format @p unorm_format formats.
- *
- * @public @memberof comp_scratch_single_images
- *
- * @ingroup comp_util
- */
-bool
-comp_scratch_single_images_ensure_mutable(struct comp_scratch_single_images *cssi,
-                                          struct vk_bundle *vk,
-                                          VkExtent2D extent)
-{
-	return ensure(cssi, vk, extent, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM);
-}
-
 void
 comp_scratch_single_images_free(struct comp_scratch_single_images *cssi, struct vk_bundle *vk)
 {
@@ -378,7 +315,12 @@ comp_scratch_single_images_get(struct comp_scratch_single_images *cssi, uint32_t
 void
 comp_scratch_single_images_done(struct comp_scratch_single_images *cssi)
 {
-	uint32_t last = indices_done(&cssi->indices);
+	comp_scratch_single_images_publish(cssi, indices_done(&cssi->indices));
+}
+
+void
+comp_scratch_single_images_publish(struct comp_scratch_single_images *cssi, uint32_t last)
+{
 
 	assert(cssi->info.width > 0);
 	assert(cssi->info.height > 0);

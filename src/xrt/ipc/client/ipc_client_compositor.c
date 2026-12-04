@@ -138,15 +138,6 @@ ipc_client_compositor_semaphore(struct xrt_compositor_semaphore *xcsem)
  */
 
 static xrt_result_t
-get_info(struct xrt_compositor *xc, struct xrt_compositor_info *out_info)
-{
-	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
-
-	xrt_result_t xret = ipc_call_compositor_get_info(icc->ipc_c, out_info);
-	IPC_CHK_ALWAYS_RET(icc->ipc_c, xret, "ipc_call_compositor_get_info");
-}
-
-static xrt_result_t
 get_system_info(struct ipc_client_compositor *icc, struct xrt_system_compositor_info *out_info)
 {
 	xrt_result_t xret = ipc_call_system_compositor_get_info(icc->ipc_c, out_info);
@@ -920,9 +911,6 @@ ipc_compositor_init(struct ipc_client_compositor *icc, struct xrt_compositor_nat
 	// Using in wait frame.
 	os_precise_sleeper_init(&icc->sleeper);
 
-	// Fetch info from the compositor, among it the format format list.
-	get_info(&(icc->base.base), &icc->base.base.info);
-
 	*out_xcn = &icc->base;
 }
 
@@ -1007,7 +995,11 @@ ipc_client_create_native_compositor(struct xrt_system_compositor *xsysc,
 	    true);                      // create_native_compositor
 	IPC_CHK_AND_RET(icc->ipc_c, xret, "ipc_call_session_create");
 
-	// Needs to be done after session create call.
+	xret = ipc_call_compositor_get_info(icc->ipc_c, &icc->base.base.info);
+	if (xret != XRT_SUCCESS) {
+		xrt_result_t cleanup = ipc_call_session_destroy(icc->ipc_c);
+		return cleanup == XRT_SUCCESS ? xret : cleanup;
+	}
 	ipc_compositor_init(icc, out_xcn);
 
 	icc->compositor_created = true;

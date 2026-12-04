@@ -50,7 +50,7 @@ enum comp_target_timing_point
  */
 enum comp_target_display_timing_usage
 {
-	COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING = 0,
+	COMP_TARGET_USE_DISPLAY_PHASE = 0,
 	COMP_TARGET_USE_DISPLAY_IF_AVAILABLE = 1,
 };
 
@@ -63,6 +63,12 @@ struct comp_target_image
 {
 	VkImage handle;
 	VkImageView view;
+	VkSemaphore present_wait;
+	VkFence present_fence;
+	bool present_pending;
+	//! Outstanding diagnostic present-ID observation for this swapchain image.
+	uint64_t observed_present_id;
+	int64_t present_lower_bound_ns;
 };
 
 /*!
@@ -160,6 +166,10 @@ struct comp_target
 	//! Whether wait_for_present is supported by this comp_target.
 	bool wait_for_present_supported;
 
+	//! Monotonic scan counter returned by the current physical display surface.
+	bool has_vblank_counter;
+	uint64_t vblank_counter;
+
 	/*
 	 *
 	 * Vulkan functions.
@@ -195,7 +205,7 @@ struct comp_target
 	 *
 	 * @pre @ref check_ready returns true
 	 */
-	void (*create_images)(struct comp_target *ct,
+	VkResult (*create_images)(struct comp_target *ct,
 	                      const struct comp_target_create_images_info *create_info,
 	                      struct vk_bundle_queue *present_queue);
 
@@ -208,14 +218,14 @@ struct comp_target
 	bool (*has_images)(struct comp_target *ct);
 
 	/*!
-	 * Acquire the next image for rendering.
+	 * Acquire the next image for rendering, adding its display wait to @p wait_ns.
 	 *
 	 * If @ref comp_target_semaphores::present_complete is not null,
 	 * your use of this image should wait on it..
 	 *
 	 * @pre @ref has_images() returns true
 	 */
-	VkResult (*acquire)(struct comp_target *ct, uint32_t *out_index);
+	VkResult (*acquire)(struct comp_target *ct, uint32_t slot, uint32_t *out_index, uint64_t *wait_ns);
 
 	/*!
 	 * Present the image at index to the screen.
@@ -266,7 +276,8 @@ struct comp_target
 	                          int64_t *out_wake_up_time_ns,
 	                          int64_t *out_desired_present_time_ns,
 	                          int64_t *out_present_slop_ns,
-	                          int64_t *out_predicted_display_time_ns);
+	                          int64_t *out_predicted_display_time_ns,
+	                          int64_t *out_predicted_display_period_ns);
 
 	/*!
 	 * The compositor tells the target a timing information about a single
@@ -275,7 +286,8 @@ struct comp_target
 	void (*mark_timing_point)(struct comp_target *ct,
 	                          enum comp_target_timing_point point,
 	                          int64_t frame_id,
-	                          int64_t when_ns);
+	                          int64_t when_ns,
+	                          int64_t image_wait_ns);
 
 	/*!
 	 * Update timing information for this target, this function should be
@@ -283,6 +295,11 @@ struct comp_target
 	 * that we get the timing data as soon as possible.
 	 */
 	VkResult (*update_timings)(struct comp_target *ct);
+
+	//! Notify a pacing target that its native session has started.
+	void (*begin_session)(struct comp_target *ct);
+
+	void (*gpu_complete)(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns);
 
 	/*!
 	 * Provide frame timing information about GPU start and stop time.
@@ -407,14 +424,14 @@ comp_target_check_ready(struct comp_target *ct)
  * @public @memberof comp_target
  * @ingroup comp_main
  */
-static inline void
+static inline VkResult
 comp_target_create_images(struct comp_target *ct,
                           const struct comp_target_create_images_info *create_info,
                           struct vk_bundle_queue *present_queue)
 {
 	COMP_TRACE_MARKER();
 
-	ct->create_images(ct, create_info, present_queue);
+	return ct->create_images(ct, create_info, present_queue);
 }
 
 /*!
@@ -438,11 +455,11 @@ comp_target_has_images(struct comp_target *ct)
  * @ingroup comp_main
  */
 static inline VkResult
-comp_target_acquire(struct comp_target *ct, uint32_t *out_index)
+comp_target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index, uint64_t *wait_ns)
 {
 	COMP_TRACE_MARKER();
 
-	return ct->acquire(ct, out_index);
+	return ct->acquire(ct, slot, out_index, wait_ns);
 }
 
 /*!
@@ -513,7 +530,8 @@ comp_target_calc_frame_pacing(struct comp_target *ct,
                               int64_t *out_wake_up_time_ns,
                               int64_t *out_desired_present_time_ns,
                               int64_t *out_present_slop_ns,
-                              int64_t *out_predicted_display_time_ns)
+                              int64_t *out_predicted_display_time_ns,
+                              int64_t *out_predicted_display_period_ns)
 {
 	COMP_TRACE_MARKER();
 
@@ -523,7 +541,8 @@ comp_target_calc_frame_pacing(struct comp_target *ct,
 	    out_wake_up_time_ns,            //
 	    out_desired_present_time_ns,    //
 	    out_present_slop_ns,            //
-	    out_predicted_display_time_ns); //
+	    out_predicted_display_time_ns,   //
+	    out_predicted_display_period_ns);
 }
 
 /*!
@@ -538,7 +557,7 @@ comp_target_mark_wake_up(struct comp_target *ct, int64_t frame_id, int64_t when_
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_WAKE_UP, frame_id, when_woke_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_WAKE_UP, frame_id, when_woke_ns, 0);
 }
 
 /*!
@@ -553,7 +572,7 @@ comp_target_mark_begin(struct comp_target *ct, int64_t frame_id, int64_t when_be
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_BEGIN, frame_id, when_began_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_BEGIN, frame_id, when_began_ns, 0);
 }
 
 /*!
@@ -564,11 +583,11 @@ comp_target_mark_begin(struct comp_target *ct, int64_t frame_id, int64_t when_be
  * @ingroup comp_main
  */
 static inline void
-comp_target_mark_submit_begin(struct comp_target *ct, int64_t frame_id, int64_t when_submit_began_ns)
+comp_target_mark_submit_begin(struct comp_target *ct, int64_t frame_id, int64_t when_submit_began_ns, int64_t image_wait_ns)
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_submit_began_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_submit_began_ns, image_wait_ns);
 }
 
 /*!
@@ -583,7 +602,7 @@ comp_target_mark_submit_end(struct comp_target *ct, int64_t frame_id, int64_t wh
 {
 	COMP_TRACE_MARKER();
 
-	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_END, frame_id, when_submit_end_ns);
+	ct->mark_timing_point(ct, COMP_TARGET_TIMING_POINT_SUBMIT_END, frame_id, when_submit_end_ns, 0);
 }
 
 /*!
@@ -598,6 +617,12 @@ comp_target_update_timings(struct comp_target *ct)
 	COMP_TRACE_MARKER();
 
 	return ct->update_timings(ct);
+}
+
+static inline void
+comp_target_gpu_complete(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns)
+{
+	ct->gpu_complete(ct, frame_id, submit_ns, complete_ns);
 }
 
 /*!

@@ -622,6 +622,10 @@ struct xrt_device
 	                               struct xrt_fov *out_fovs,
 	                               struct xrt_pose *out_poses);
 
+	/** Optional calibrated stereo views bracketed by real samples. Never extrapolates. */
+	xrt_result_t (*get_recorded_stereo_views)(struct xrt_device *xdev, int64_t at_timestamp_ns,
+	                                           struct xrt_space_relation *head, struct xrt_pose eyes[2]);
+
 	/**
 	 * Compute the distortion at a single point.
 	 *
@@ -753,6 +757,9 @@ struct xrt_device
 	void (*destroy)(struct xrt_device *xdev);
 
 	// Add new functions above destroy.
+	//! Notify a device whose prediction uses the refresh interval selected by the display owner.
+	void (*set_display_interval)(struct xrt_device *xdev, int64_t interval_ns);
+
 };
 
 /*!

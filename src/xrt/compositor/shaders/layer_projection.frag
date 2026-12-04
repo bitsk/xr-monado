@@ -6,6 +6,8 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "subimage.inc.glsl"
 
 layout (binding = 0, std140) uniform Config
 {
@@ -24,6 +26,6 @@ layout (location = 0) out vec4 out_color;
 
 void main ()
 {
-	out_color = texture(image, uv);
+	out_color = sample_subimage(image, uv, subimage_bounds(ubo.post_transform), true);
 	out_color = clamp(out_color * ubo.color_scale + ubo.color_bias, 0.0, 1.0);
 }

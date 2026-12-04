@@ -89,6 +89,14 @@ struct comp_compositor
 {
 	struct comp_base base;
 
+	//! A direct scene renderer supplies its own pipelines and records straight into the target.
+	bool direct_scene;
+	bool direct_ffr;
+	bool direct_atw;
+	bool direct_realtime;
+	const VkDebugUtilsMessengerCreateInfoEXT *validation;
+	VkDebugUtilsMessengerEXT validation_messenger;
+
 	//! The active view configurations
 	struct xrt_view_config view_configs[XRT_MAX_COMPOSITOR_VIEW_CONFIGS_COUNT];
 	//! The amount of view configs
@@ -234,6 +242,12 @@ comp_compositor(struct xrt_compositor *xc)
 		U_LOG_I(__VA_ARGS__);                                                                                  \
 	}
 
+
+xrt_result_t
+comp_direct_create_clients(struct comp_compositor *c, struct xrt_system_compositor **out);
+
+struct comp_compositor *
+comp_direct_target_open(struct xrt_device *xdev, const char *target, const VkDebugUtilsMessengerCreateInfoEXT *validation, bool atw, bool ffr, bool realtime);
 
 #ifdef __cplusplus
 }

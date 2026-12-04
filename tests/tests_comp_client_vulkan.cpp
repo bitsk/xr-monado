@@ -126,14 +126,19 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 	                           optional_device_extension_list.get(),
 	                           U_LOGGING_TRACE,
 	                           false /* only_compute_queue */,
+	                           false /* direct_display */,
 	                           true /*timeline_semaphore*/,
 	                           -1,
-	                           -1};
+	                           -1,
+	                           false /* direct_scene */,
+	                           nullptr,
+	                           nullptr};
 	vk_bundle vk_bundle_storage{};
 	vk_bundle *vk = &vk_bundle_storage;
 	comp_vulkan_results results{};
 	REQUIRE(comp_vulkan_init_bundle(vk, &args, &results));
-	struct xrt_compositor_vk *xcvk = xrt_gfx_vk_provider_create( //
+	struct xrt_compositor_vk *xcvk = nullptr;
+	xrt_result_t create_result = xrt_gfx_vk_provider_create( //
 	    xcn,                                                     //
 	    vk->instance,                                            //
 	    vkGetInstanceProcAddr,                                   //
@@ -151,10 +156,12 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 #error "Need port for fence sync handles checkers"
 #endif
 	    vk->has_KHR_image_format_list, // image_format_list_enabled
+	    false,                         // image_drm_format_modifier_enabled
 	    false,                         // debug_utils_enabled
 	    false,                         // renderdoc_enabled
 	    vk->main_queue->family_index,  //
-	    vk->main_queue->index);
+	    vk->main_queue->index, &xcvk);
+	REQUIRE(create_result == XRT_SUCCESS);
 	struct xrt_compositor *xc = &xcvk->base;
 
 	SECTION("CreateSwapchain calls native create")

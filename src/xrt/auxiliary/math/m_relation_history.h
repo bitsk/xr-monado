@@ -90,6 +90,11 @@ m_relation_history_get(const struct m_relation_history *rh,
                        int64_t at_timestamp_ns,
                        struct xrt_space_relation *out_relation);
 
+/*! Exact or interpolated recorded attitude. Outside the retained interval returns INVALID. */
+enum m_relation_history_result
+m_relation_history_get_recorded(const struct m_relation_history *rh, int64_t at_timestamp_ns,
+                                struct xrt_space_relation *out_relation);
+
 /*!
  * Get the latest report in the buffer, if any.
  *

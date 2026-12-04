@@ -26,6 +26,7 @@ chl_frame_state_init(struct chl_frame_state *frame_state,
                      uint32_t view_count,
                      bool do_timewarp,
                      bool fast_path,
+                     uint32_t slot,
                      struct chl_scratch *scratch)
 {
 	assert(rr != NULL);
@@ -41,7 +42,7 @@ chl_frame_state_init(struct chl_frame_state *frame_state,
 	    fast_path,            // fast_path
 	    do_timewarp);         // do_timewarp
 
-	chl_scratch_state_init_and_get(&frame_state->scratch_state, scratch);
+	chl_scratch_state_init(&frame_state->scratch_state, scratch, slot);
 }
 
 void
@@ -65,7 +66,8 @@ chl_frame_state_fini(struct chl_frame_state *frame_state)
 
 void
 chl_frame_state_gfx_set_views(struct chl_frame_state *frame_state,
-                              const struct xrt_pose world_poses[XRT_MAX_VIEWS],
+                              const struct xrt_pose world_poses_scanout_begin[XRT_MAX_VIEWS],
+                              const struct xrt_pose world_poses_scanout_end[XRT_MAX_VIEWS],
                               const struct xrt_pose eye_poses[XRT_MAX_VIEWS],
                               const struct xrt_fov fovs[XRT_MAX_VIEWS],
                               uint32_t layer_count)
@@ -93,7 +95,8 @@ chl_frame_state_gfx_set_views(struct chl_frame_state *frame_state,
 
 		comp_render_gfx_add_squash_view( //
 		    &frame_state->data,          //
-		    &world_poses[i],             //
+		    &world_poses_scanout_begin[i], //
+		    &world_poses_scanout_end[i],   //
 		    &eye_poses[i],               //
 		    &fovs[i],                    //
 		    rsci->image,                 // squash_image

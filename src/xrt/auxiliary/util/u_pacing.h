@@ -102,13 +102,15 @@ struct u_pacing_compositor
 	 * @param[in] point    The point to record for a frame.
 	 * @param[in] frame_id The frame ID to record for.
 	 * @param[in] when_ns  The timestamp of the event.
+	 * @param[in] image_wait_ns  Time blocked obtaining render or display images before SUBMIT_BEGIN, otherwise zero.
 	 *
 	 * @see @ref frame-pacing.
 	 */
 	void (*mark_point)(struct u_pacing_compositor *upc,
 	                   enum u_timing_point point,
 	                   int64_t frame_id,
-	                   int64_t when_ns);
+	                   int64_t when_ns,
+	                   int64_t image_wait_ns);
 
 	/*!
 	 * Provide frame timing information about a delivered frame.
@@ -162,6 +164,15 @@ struct u_pacing_compositor
 	                 int64_t gpu_start_ns,
 	                 int64_t gpu_end_ns,
 	                 int64_t when_ns);
+
+	//! Optional FIFO completion interval in host monotonic time for this present ID.
+	void (*present_bounds)(struct u_pacing_compositor *upc, int64_t frame_id, int64_t lower_ns, int64_t upper_ns);
+
+	//! Begin a new active display sequence after the native compositor was stopped.
+	void (*begin_session)(struct u_pacing_compositor *upc);
+
+	//! Optional submit-to-completion feedback on the ordered fence worker, in host monotonic time.
+	void (*gpu_complete)(struct u_pacing_compositor *upc, int64_t frame_id, int64_t submit_ns, int64_t complete_ns);
 
 	/*!
 	 * Provide a vblank timing information, derived from the
@@ -236,9 +247,9 @@ u_pc_predict(struct u_pacing_compositor *upc,
  * @ingroup aux_pacing
  */
 static inline void
-u_pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns)
+u_pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns, int64_t image_wait_ns)
 {
-	upc->mark_point(upc, point, frame_id, when_ns);
+	upc->mark_point(upc, point, frame_id, when_ns, image_wait_ns);
 }
 
 /*!
@@ -742,7 +753,11 @@ u_pc_display_timing_create(int64_t estimated_frame_period_ns,
  * @see u_pacing_compositor
  */
 xrt_result_t
-u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc);
+u_pc_phase_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc);
+
+//! Select fixed scan opportunities for a phase pacer with a separate late-warp producer.
+void
+u_pc_phase_scan_every_vblank(struct u_pacing_compositor *upc);
 
 /*!
  * Creates a new application pacing factory helper.

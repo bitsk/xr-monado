@@ -3,6 +3,7 @@
 #pragma once
 
 #include "xrt/xrt_device.h"
+#include "util/u_distortion_mesh.h"
 #include "qiyu_hmd_profile.h"
 #include <math.h>
 
@@ -29,18 +30,41 @@ a081_compute_distortion(struct xrt_device *xdev, uint32_t view, float u, float v
 	const float radial = 1.0f + r2 * (profile->lens_even[0] + r2 * (profile->lens_even[1] + r2 * profile->lens_even[2]));
 	const float sx = x * radial / scale_x;
 	const float sy = y * radial / scale_y;
-	out->r = (struct xrt_vec2){0.5f + 0.5f * sx * 0.9965f, 0.5f + 0.5f * sy * 0.9965f};
-	out->g = (struct xrt_vec2){0.5f + 0.5f * sx, 0.5f + 0.5f * sy};
-	out->b = (struct xrt_vec2){0.5f + 0.5f * sx * 1.0040f, 0.5f + 0.5f * sy * 1.0040f};
+	const struct xrt_uv_triplet rgb = {
+	    {0.5f + 0.5f * sx * 0.9965f, 0.5f + 0.5f * sy * 0.9965f},
+	    {0.5f + 0.5f * sx, 0.5f + 0.5f * sy},
+	    {0.5f + 0.5f * sx * 1.0040f, 0.5f + 0.5f * sy * 1.0040f},
+	};
+	*out = rgb;
 	// Keep out-of-image UVs: the compositor must show the black border,
 	// rather than stretching the last texel across the lens periphery.
 	return XRT_SUCCESS;
 }
 
-static void
+// Concentrate samples where radial curvature is greatest. In [-1,1] the
+// central spacing is 4/3 of a regular grid, and edge spacing is 1/3.
+static inline float
+a081_mesh_knot(unsigned index, unsigned cells)
+{
+	float t = 2.0f * (float)index / (float)cells - 1.0f;
+	return 0.5f + 0.5f * (t + (t - t * t * t) / 3.0f);
+}
+
+static xrt_result_t
 a081_setup_optics(struct xrt_device *xdev)
 {
 	xdev->compute_distortion = a081_compute_distortion;
 	xdev->hmd->distortion.models = XRT_DISTORTION_MODEL_COMPUTE;
-	xdev->hmd->distortion.preferred = XRT_DISTORTION_MODEL_COMPUTE;
+	// Native-size and oversampled eye images use the same RGB warp.
+	enum { cells = 164 };
+	float axis[cells + 1];
+	for (unsigned i = 0; i <= cells; ++i) {
+		axis[i] = a081_mesh_knot(i, cells);
+	}
+	const struct u_distortion_mesh_grid grid = {cells, axis};
+	xrt_result_t result = u_distortion_mesh_fill_in_compute(xdev, &grid);
+	if (result == XRT_SUCCESS) {
+		xdev->hmd->distortion.preferred = XRT_DISTORTION_MODEL_MESHUV;
+	}
+	return result;
 }

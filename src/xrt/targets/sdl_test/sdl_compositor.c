@@ -238,7 +238,7 @@ compositor_init_vulkan(struct sdl_compositor *c, enum u_logging_level log_level)
 static bool
 compositor_init_pacing(struct sdl_compositor *c)
 {
-	xrt_result_t xret = u_pc_fake_create(c->settings.frame_interval_ns, os_monotonic_get_ns(), &c->upc);
+	xrt_result_t xret = u_pc_phase_create(c->settings.frame_interval_ns, os_monotonic_get_ns(), &c->upc);
 	if (xret != XRT_SUCCESS) {
 		SC_ERROR(c, "Failed to create fake pacing helper!");
 		return false;
@@ -413,7 +413,7 @@ sdl_compositor_mark_frame(struct xrt_compositor *xc,
 
 	switch (point) {
 	case XRT_COMPOSITOR_FRAME_POINT_WOKE:
-		u_pc_mark_point(c->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns, 0);
 		return XRT_SUCCESS;
 	default: assert(false);
 	}
@@ -475,7 +475,7 @@ sdl_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_
 	// When we begin rendering.
 	{
 		int64_t now_ns = os_monotonic_get_ns();
-		u_pc_mark_point(c->upc, U_TIMING_POINT_BEGIN, frame_id, now_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_BEGIN, frame_id, now_ns, 0);
 	}
 
 	// Render with SDL.
@@ -484,10 +484,10 @@ sdl_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_
 	// When we are submitting to the GPU.
 	{
 		int64_t now_ns = os_monotonic_get_ns();
-		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, now_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, now_ns, 0);
 
 		now_ns = os_monotonic_get_ns();
-		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_END, frame_id, now_ns);
+		u_pc_mark_point(c->upc, U_TIMING_POINT_SUBMIT_END, frame_id, now_ns, 0);
 	}
 
 	// Now is a good point to garbage collect.
@@ -612,5 +612,5 @@ sdl_compositor_create_system(struct sdl_program *sp, struct xrt_system_composito
 	assert(xret == XRT_SUCCESS && upaf != NULL);
 
 	return comp_multi_create_system_compositor(&sp->c.base.base, upaf, sdl_compositor_get_view_config,
-	                                           &sp->c.sys_info, false, out_xsysc);
+	                                           &sp->c.sys_info, COMP_MULTI_RENDER_THREAD, false, out_xsysc);
 }

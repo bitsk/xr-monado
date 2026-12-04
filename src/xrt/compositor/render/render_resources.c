@@ -18,9 +18,8 @@
 
 #include "render/render_interface.h"
 
-
+#include <inttypes.h>
 #include <stdio.h>
-
 
 /*
  *
@@ -69,7 +68,6 @@ create_gfx_ubo_and_src_descriptor_set_layout(struct vk_bundle *vk,
 	return VK_SUCCESS;
 }
 
-
 /*
  *
  * Mesh
@@ -98,7 +96,6 @@ init_mesh_vertex_buffers(struct vk_bundle *vk,
 	VkDeviceSize vbo_size = stride * vertex_count;
 	VkDeviceSize ibo_size = sizeof(int) * index_counts;
 
-
 	// Don't create vbo if size is zero.
 	if (vbo_size == 0) {
 		return true;
@@ -119,7 +116,6 @@ init_mesh_vertex_buffers(struct vk_bundle *vk,
 	    vertices,              // data
 	    vbo_size);             // size
 	VK_CHK_WITH_RET(ret, "render_buffer_write", false);
-
 
 	// Don't create index buffer if size is zero.
 	if (ibo_size == 0) {
@@ -173,7 +169,6 @@ init_mesh_ubo_buffers(struct vk_bundle *vk, struct render_buffer ubo[XRT_MAX_VIE
 	}
 	return true;
 }
-
 
 /*
  *
@@ -378,7 +373,6 @@ create_compute_distortion_pipeline(struct vk_bundle *vk,
 	    out_compute_pipeline);         // out_compute_pipeline
 }
 
-
 /*
  *
  * Mock image.
@@ -408,7 +402,6 @@ prepare_mock_image_locked(struct vk_bundle *vk, VkCommandBuffer cmd, VkImage dst
 
 	return VK_SUCCESS;
 }
-
 
 /*
  *
@@ -499,7 +492,6 @@ teardown_scratch_color_image(struct vk_bundle *vk, struct render_scratch_color_i
 	DF(Memory, rsci->device_memory);
 }
 
-
 /*
  *
  * 'Exported' renderer functions.
@@ -521,7 +513,6 @@ render_resources_init(struct render_resources *r,
 
 	r->vk = vk;
 	r->shaders = shaders;
-
 
 	/*
 	 * Constants
@@ -545,7 +536,6 @@ render_resources_init(struct render_resources *r,
 
 	r->compute.layer.image_array_size =
 	    MIN(vk->limits.max_per_stage_descriptor_sampled_images, RENDER_MAX_IMAGES_SIZE);
-
 
 	/*
 	 * Common samplers.
@@ -583,7 +573,6 @@ render_resources_init(struct render_resources *r,
 
 	VK_NAME_SAMPLER(vk, r->samplers.clamp_to_border_black, "render_resources sampler clamp_to_border_black");
 
-
 	/*
 	 * Command buffer pool, needs to go first.
 	 */
@@ -592,18 +581,6 @@ render_resources_init(struct render_resources *r,
 	VK_CHK_WITH_RET(ret, "vk_cmd_pool_init", false);
 
 	VK_NAME_COMMAND_POOL(vk, r->distortion_pool.pool, "render_resources distortion command pool");
-
-	VkCommandPoolCreateInfo command_pool_info = {
-	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-	    .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-	    .queueFamilyIndex = vk->main_queue->family_index,
-	};
-
-	ret = vk->vkCreateCommandPool(vk->device, &command_pool_info, NULL, &r->cmd_pool);
-	VK_CHK_WITH_RET(ret, "vkCreateCommandPool", false);
-
-	VK_NAME_COMMAND_POOL(vk, r->cmd_pool, "render_resources command pool");
-
 
 	/*
 	 * Mock, used as a default image empty image.
@@ -645,9 +622,8 @@ render_resources_init(struct render_resources *r,
 
 		VK_NAME_IMAGE_VIEW(vk, r->mock.color.image_view, "render_resources mock color image view");
 
-
 		VkCommandBuffer cmd = VK_NULL_HANDLE;
-		ret = vk_cmd_create_and_begin_cmd_buffer_locked(vk, r->cmd_pool, 0, &cmd);
+		ret = vk_cmd_create_and_begin_cmd_buffer_locked(vk, r->distortion_pool.pool, 0, &cmd);
 		VK_CHK_WITH_RET(ret, "vk_cmd_create_and_begin_cmd_buffer_locked", false);
 
 		VK_NAME_COMMAND_BUFFER(vk, cmd, "render_resources mock command buffer");
@@ -658,12 +634,11 @@ render_resources_init(struct render_resources *r,
 		    r->mock.color.image);        // dst
 		VK_CHK_WITH_RET(ret, "prepare_mock_image_locked", false);
 
-		ret = vk_cmd_end_submit_wait_and_free_cmd_buffer_locked(vk, vk->main_queue, r->cmd_pool, cmd);
+		ret = vk_cmd_end_submit_wait_and_free_cmd_buffer_locked(vk, vk->main_queue, r->distortion_pool.pool, cmd);
 		VK_CHK_WITH_RET(ret, "vk_cmd_end_submit_wait_and_free_cmd_buffer_locked", false);
 
 		// No need to wait, submit waits on the fence.
 	}
-
 
 	/*
 	 * Shared
@@ -673,86 +648,6 @@ render_resources_init(struct render_resources *r,
 	VK_CHK_WITH_RET(ret, "vk_create_pipeline_cache", false);
 
 	VK_NAME_PIPELINE_CACHE(vk, r->pipeline_cache, "render_resources pipeline cache");
-
-	VkCommandBufferAllocateInfo cmd_buffer_info = {
-	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-	    .commandPool = r->cmd_pool,
-	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-	    .commandBufferCount = 1,
-	};
-
-	ret = vk->vkAllocateCommandBuffers( //
-	    vk->device,                     // device
-	    &cmd_buffer_info,               // pAllocateInfo
-	    &r->cmd);                       // pCommandBuffers
-	VK_CHK_WITH_RET(ret, "vkAllocateCommandBuffers", false);
-
-	VK_NAME_COMMAND_BUFFER(vk, r->cmd, "render_resources command buffer");
-
-
-	/*
-	 * Gfx.
-	 */
-
-	{
-		// Number of layer shader runs (views) times number of layers.
-		const uint32_t layer_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(r) * RENDER_MAX_LAYERS;
-
-		// Two mesh distortion runs.
-		const uint32_t mesh_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(r);
-
-		struct vk_descriptor_pool_info mesh_pool_info = {
-		    .uniform_per_descriptor_count = 1,
-		    .sampler_per_descriptor_count = 1,
-		    .storage_image_per_descriptor_count = 0,
-		    .storage_buffer_per_descriptor_count = 0,
-		    .descriptor_count = layer_shader_count + mesh_shader_count,
-		    .freeable = false,
-		};
-
-		ret = vk_create_descriptor_pool(          //
-		    vk,                                   // vk_bundle
-		    &mesh_pool_info,                      // info
-		    &r->gfx.ubo_and_src_descriptor_pool); // out_descriptor_pool
-		VK_CHK_WITH_RET(ret, "vk_create_descriptor_pool", false);
-
-		VK_NAME_DESCRIPTOR_POOL(vk, r->gfx.ubo_and_src_descriptor_pool,
-		                        "render_resources ubo and src descriptor pool");
-
-		VkBufferUsageFlags usage_flags = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-		VkMemoryPropertyFlags memory_property_flags = //
-		    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |    //
-		    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;      //
-
-		uint32_t buffer_count = 0;
-
-		// One UBO per layer shader.
-		buffer_count += layer_shader_count;
-
-		// One UBO per mesh shader.
-		buffer_count += RENDER_MAX_LAYER_RUNS_COUNT(r);
-
-		// We currently use the aligmnent as max UBO size.
-		static_assert(sizeof(struct render_gfx_mesh_ubo_data) <= RENDER_ALWAYS_SAFE_UBO_ALIGNMENT, "MAX");
-
-		// Calculate size.
-		VkDeviceSize size = buffer_count * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT;
-
-		ret = render_buffer_init(  //
-		    vk,                    // vk_bundle
-		    &r->gfx.shared_ubo,    // buffer
-		    usage_flags,           // usage_flags
-		    memory_property_flags, // memory_property_flags
-		    size);                 // size
-		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-		VK_NAME_BUFFER(vk, r->gfx.shared_ubo.buffer, "render_resources gfx shared ubo");
-
-		ret = render_buffer_map( //
-		    vk,                  // vk_bundle
-		    &r->gfx.shared_ubo); // buffer
-		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
-	}
-
 
 	/*
 	 * Gfx layer.
@@ -776,7 +671,6 @@ render_resources_init(struct render_resources *r,
 
 	VK_NAME_PIPELINE_LAYOUT(vk, r->gfx.layer.shared.pipeline_layout,
 	                        "render_resources gfx layer shared pipeline layout");
-
 
 	/*
 	 * Mesh static.
@@ -819,36 +713,9 @@ render_resources_init(struct render_resources *r,
 		return false;
 	}
 
-
 	/*
 	 * Compute static.
 	 */
-
-	VkBufferUsageFlags ubo_usage_flags = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-	VkMemoryPropertyFlags memory_property_flags =
-	    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-
-	const uint32_t compute_descriptor_count = //
-	    1 +                                   // Shared/distortion run(s).
-	    RENDER_MAX_LAYER_RUNS_COUNT(r);       // Layer shader run(s).
-
-	struct vk_descriptor_pool_info compute_pool_info = {
-	    .uniform_per_descriptor_count = 1,
-	    // layer images
-	    .sampler_per_descriptor_count = r->compute.layer.image_array_size + RENDER_DISTORTION_IMAGES_COUNT(r),
-	    .storage_image_per_descriptor_count = 1,
-	    .storage_buffer_per_descriptor_count = 0,
-	    .descriptor_count = compute_descriptor_count,
-	    .freeable = false,
-	};
-
-	ret = vk_create_descriptor_pool(  //
-	    vk,                           // vk_bundle
-	    &compute_pool_info,           // info
-	    &r->compute.descriptor_pool); // out_descriptor_pool
-	VK_CHK_WITH_RET(ret, "vk_create_descriptor_pool", false);
-
-	VK_NAME_DESCRIPTOR_POOL(vk, r->compute.descriptor_pool, "render_resources compute descriptor pool");
 
 	/*
 	 * Layer pipeline
@@ -908,25 +775,6 @@ render_resources_init(struct render_resources *r,
 	VK_CHK_WITH_RET(ret, "create_compute_layer_pipeline", false);
 
 	VK_NAME_PIPELINE(vk, r->compute.layer.timewarp_pipeline, "render_resources compute layer timewarp pipeline");
-
-	size_t layer_ubo_size = sizeof(struct render_compute_layer_ubo_data);
-
-	for (uint32_t i = 0; i < r->view_count; i++) {
-		ret = render_buffer_init(      //
-		    vk,                        // vk_bundle
-		    &r->compute.layer.ubos[i], // buffer
-		    ubo_usage_flags,           // usage_flags
-		    memory_property_flags,     // memory_property_flags
-		    layer_ubo_size);           // size
-		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-		VK_NAME_BUFFER(vk, r->compute.layer.ubos[i].buffer, "render_resources compute layer ubo");
-
-		ret = render_buffer_map(        //
-		    vk,                         // vk_bundle
-		    &r->compute.layer.ubos[i]); // buffer
-		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
-	}
-
 
 	/*
 	 * Distortion pipeline
@@ -989,22 +837,6 @@ render_resources_init(struct render_resources *r,
 	VK_NAME_PIPELINE(vk, r->compute.distortion.timewarp_pipeline,
 	                 "render_resources compute distortion timewarp pipeline");
 
-	size_t distortion_ubo_size = sizeof(struct render_compute_distortion_ubo_data);
-
-	ret = render_buffer_init(       //
-	    vk,                         // vk_bundle
-	    &r->compute.distortion.ubo, // buffer
-	    ubo_usage_flags,            // usage_flags
-	    memory_property_flags,      // memory_property_flags
-	    distortion_ubo_size);       // size
-	VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-	VK_NAME_BUFFER(vk, r->compute.distortion.ubo.buffer, "render_resources compute distortion ubo");
-	ret = render_buffer_map(         //
-	    vk,                          // vk_bundle
-	    &r->compute.distortion.ubo); // buffer
-	VK_CHK_WITH_RET(ret, "render_buffer_map", false);
-
-
 	/*
 	 * Clear pipeline.
 	 */
@@ -1020,23 +852,6 @@ render_resources_init(struct render_resources *r,
 
 	VK_NAME_PIPELINE(vk, r->compute.clear.pipeline, "render_resources compute clear pipeline");
 
-	size_t clear_ubo_size = sizeof(struct render_compute_distortion_ubo_data);
-
-	ret = render_buffer_init(  //
-	    vk,                    // vk_bundle
-	    &r->compute.clear.ubo, // buffer
-	    ubo_usage_flags,       // usage_flags
-	    memory_property_flags, // memory_property_flags
-	    clear_ubo_size);       // size
-	VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-	VK_NAME_BUFFER(vk, r->compute.clear.ubo.buffer, "render_resources compute clear ubo");
-
-	ret = render_buffer_map(    //
-	    vk,                     // vk_bundle
-	    &r->compute.clear.ubo); // buffer
-	VK_CHK_WITH_RET(ret, "render_buffer_map", false);
-
-
 	/*
 	 * Compute distortion textures, not created until later.
 	 */
@@ -1051,28 +866,6 @@ render_resources_init(struct render_resources *r,
 		r->distortion.device_memories[i] = VK_NULL_HANDLE;
 	}
 
-
-	/*
-	 * Timestamp pool.
-	 */
-
-	VkQueryPoolCreateInfo poolInfo = {
-	    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-	    .pNext = NULL,
-	    .flags = 0, // Reserved.
-	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
-	    .queryCount = 2,         // Start & end
-	    .pipelineStatistics = 0, // Not used.
-	};
-
-	vk->vkCreateQueryPool( //
-	    vk->device,        // device
-	    &poolInfo,         // pCreateInfo
-	    NULL,              // pAllocator
-	    &r->query_pool);   // pQueryPool
-
-	VK_NAME_QUERY_POOL(vk, r->query_pool, "render_resources query pool");
-
 	/*
 	 * Done
 	 */
@@ -1080,6 +873,113 @@ render_resources_init(struct render_resources *r,
 	U_LOG_I("New renderer initialized!");
 
 	return true;
+}
+
+static VkResult
+mapped_uniform(struct vk_bundle *vk, struct render_buffer *buffer, size_t size)
+{
+	VkResult ret = render_buffer_init(vk, buffer, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+	                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, size);
+	VK_CHK_AND_RET(ret, "render_buffer_init");
+	return render_buffer_map(vk, buffer);
+}
+
+VkResult
+render_frame_commands_init(struct render_resources *r, struct render_frame_resources *frame)
+{
+	struct vk_bundle *vk = r->vk;
+	VkCommandPoolCreateInfo pool = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+	    .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+	    .queueFamilyIndex = vk->main_queue->family_index,
+	};
+	VkResult ret = vk->vkCreateCommandPool(vk->device, &pool, NULL, &frame->cmd_pool);
+	VK_CHK_AND_RET(ret, "vkCreateCommandPool");
+	VkCommandBufferAllocateInfo cmd = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+	    .commandPool = frame->cmd_pool,
+	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+	    .commandBufferCount = 1,
+	};
+	ret = vk->vkAllocateCommandBuffers(vk->device, &cmd, &frame->cmd);
+	VK_CHK_AND_RET(ret, "vkAllocateCommandBuffers");
+	VkQueryPoolCreateInfo queries = {
+	    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
+	    .queryCount = RENDER_QUERY_COUNT,
+	};
+	ret = vk->vkCreateQueryPool(vk->device, &queries, NULL, &frame->query_pool);
+	return ret;
+}
+
+VkResult
+render_frame_resources_init(struct render_resources *r, struct render_frame_resources *frame, bool compute)
+{
+	struct vk_bundle *vk = r->vk;
+	VkResult ret;
+	struct vk_descriptor_pool_info descriptors = {.uniform_per_descriptor_count = 1};
+	if (compute) {
+		descriptors.descriptor_count = 1 + r->view_count;
+		descriptors.sampler_per_descriptor_count = r->compute.layer.image_array_size + RENDER_DISTORTION_IMAGES_COUNT(r);
+		descriptors.storage_image_per_descriptor_count = 1;
+		for (uint32_t i = 0; i < r->view_count; i++) {
+			ret = mapped_uniform(vk, &frame->layer_ubos[i], sizeof(struct render_compute_layer_ubo_data));
+			VK_CHK_AND_RET(ret, "mapped_uniform(layer)");
+		}
+		ret = mapped_uniform(vk, &frame->clear_ubo, sizeof(struct render_compute_distortion_ubo_data));
+		VK_CHK_AND_RET(ret, "mapped_uniform(clear)");
+		ret = mapped_uniform(vk, &frame->distortion_ubo, sizeof(struct render_compute_distortion_ubo_data));
+		VK_CHK_AND_RET(ret, "mapped_uniform(distortion)");
+	} else {
+		descriptors.descriptor_count = r->view_count * (RENDER_MAX_LAYERS + 1);
+		descriptors.sampler_per_descriptor_count = 1;
+		static_assert(sizeof(struct render_gfx_mesh_ubo_data) <= RENDER_ALWAYS_SAFE_UBO_ALIGNMENT, "UBO alignment");
+		ret = mapped_uniform(vk, &frame->gfx_ubo, descriptors.descriptor_count * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT);
+		VK_CHK_AND_RET(ret, "mapped_uniform(graphics)");
+	}
+	return vk_create_descriptor_pool(vk, &descriptors, &frame->descriptor_pool);
+}
+
+VkResult
+render_log_passes(struct render_resources *r, int64_t frame_id, bool compute)
+{
+	if (!r->frame->pass_count) {
+		return VK_SUCCESS;
+	}
+	struct vk_bundle *vk = r->vk;
+	uint64_t ticks[2 * RENDER_MAX_GPU_PASSES];
+	uint32_t n = r->frame->pass_count * 2;
+	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->frame->query_pool, 2, n, n * sizeof(*ticks),
+	                                            ticks, sizeof(*ticks), VK_QUERY_RESULT_64_BIT);
+	VK_CHK_AND_RET(ret, "vkGetQueryPoolResults(render passes)");
+	const uint64_t mask = UINT64_MAX >> (64 - r->vk->features.timestamp_valid_bits);
+	for (uint32_t i = 0; i < r->frame->pass_count; i++) {
+		uint64_t delta = (ticks[2 * i + 1] - ticks[2 * i]) & mask;
+		uint64_t ns = (uint64_t)((double)delta * r->vk->features.timestamp_period);
+		if (compute) {
+			fprintf(stderr, "A081_COMP_GPU_PASS frame=%" PRIi64 " pass=%s groups_x=%u groups_y=%u groups_z=%u gpu_ns=%" PRIu64 "\n",
+			        frame_id, r->frame->passes[i].name, r->frame->passes[i].x, r->frame->passes[i].y, r->frame->passes[i].z, ns);
+		} else {
+			fprintf(stderr, "A081_COMP_GFX_PASS frame=%" PRIi64 " pass=%s width=%u height=%u gpu_ns=%" PRIu64 "\n",
+			        frame_id, r->frame->passes[i].name, r->frame->passes[i].x, r->frame->passes[i].y, ns);
+		}
+	}
+	return VK_SUCCESS;
+}
+
+void
+render_frame_resources_fini(struct render_resources *r, struct render_frame_resources *frame)
+{
+	struct vk_bundle *vk = r->vk;
+	D(CommandPool, frame->cmd_pool);
+	D(QueryPool, frame->query_pool);
+	D(DescriptorPool, frame->descriptor_pool);
+	render_buffer_fini(vk, &frame->gfx_ubo);
+	render_buffer_fini(vk, &frame->clear_ubo);
+	render_buffer_fini(vk, &frame->distortion_ubo);
+	for (uint32_t i = 0; i < r->view_count; i++) {
+		render_buffer_fini(vk, &frame->layer_ubos[i]);
+	}
 }
 
 void
@@ -1101,23 +1001,17 @@ render_resources_fini(struct render_resources *r)
 	D(Image, r->mock.color.image);
 	DF(Memory, r->mock.color.memory);
 
-	render_buffer_fini(vk, &r->gfx.shared_ubo);
-	D(DescriptorPool, r->gfx.ubo_and_src_descriptor_pool);
-
 	D(DescriptorSetLayout, r->gfx.layer.shared.descriptor_set_layout);
 	D(PipelineLayout, r->gfx.layer.shared.pipeline_layout);
 
 	D(DescriptorSetLayout, r->mesh.descriptor_set_layout);
 	D(PipelineLayout, r->mesh.pipeline_layout);
 	D(PipelineCache, r->pipeline_cache);
-	D(QueryPool, r->query_pool);
 	render_buffer_fini(vk, &r->mesh.vbo);
 	render_buffer_fini(vk, &r->mesh.ibo);
 	for (uint32_t i = 0; i < r->view_count; ++i) {
 		render_buffer_fini(vk, &r->mesh.ubos[i]);
 	}
-
-	D(DescriptorPool, r->compute.descriptor_pool);
 
 	D(DescriptorSetLayout, r->compute.layer.descriptor_set_layout);
 	D(Pipeline, r->compute.layer.non_timewarp_pipeline);
@@ -1132,14 +1026,8 @@ render_resources_fini(struct render_resources *r)
 	D(Pipeline, r->compute.clear.pipeline);
 
 	render_distortion_images_fini(r);
-	render_buffer_fini(vk, &r->compute.clear.ubo);
-	for (uint32_t i = 0; i < r->view_count; i++) {
-		render_buffer_fini(vk, &r->compute.layer.ubos[i]);
-	}
-	render_buffer_fini(vk, &r->compute.distortion.ubo);
 
 	vk_cmd_pool_destroy(vk, &r->distortion_pool);
-	D(CommandPool, r->cmd_pool);
 
 	// Finally forget about the vk bundle. We do not own it!
 	r->vk = NULL;
@@ -1156,24 +1044,22 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
 		return false;
 	}
 
-
 	/*
 	 * Query how long things took.
 	 */
 
-	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
 	uint64_t timestamps[2] = {0};
 
 	vk->vkGetQueryPoolResults( //
 	    vk->device,            // device
-	    r->query_pool,         // queryPool
+	    r->frame->query_pool,         // queryPool
 	    0,                     // firstQuery
 	    2,                     // queryCount
 	    sizeof(uint64_t) * 2,  // dataSize
 	    timestamps,            // pData
 	    sizeof(uint64_t),      // stride
 	    flags);                // flags
-
 
 	/*
 	 * Convert from GPU context to CPU context, has to be
@@ -1186,7 +1072,6 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
 
 	uint64_t gpu_start_ns = timestamps[0];
 	uint64_t gpu_end_ns = timestamps[1];
-
 
 	/*
 	 * Done
@@ -1208,12 +1093,12 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 	 * Query how long things took.
 	 */
 
-	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
 	uint64_t timestamps[2] = {0};
 
 	ret = vk->vkGetQueryPoolResults( //
 	    vk->device,                  // device
-	    r->query_pool,               // queryPool
+	    r->frame->query_pool,               // queryPool
 	    0,                           // firstQuery
 	    2,                           // queryCount
 	    sizeof(uint64_t) * 2,        // dataSize
@@ -1225,17 +1110,16 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 		return false;
 	}
 
-
 	/*
 	 * Convert from ticks to nanoseconds
 	 */
 
-	double duration_ticks = (double)(timestamps[1] - timestamps[0]);
+	const uint64_t mask = UINT64_MAX >> (64 - vk->features.timestamp_valid_bits);
+	double duration_ticks = (double)((timestamps[1] - timestamps[0]) & mask);
 	*out_gpu_duration_ns = (uint64_t)(duration_ticks * vk->features.timestamp_period);
 
 	return true;
 }
-
 
 /*
  *

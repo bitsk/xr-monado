@@ -81,6 +81,8 @@ extern "C" {
  * composition (which is this number divided by number of composition).
  */
 #define RENDER_MAX_LAYER_RUNS_SIZE (XRT_MAX_VIEWS)
+#define RENDER_MAX_GPU_PASSES (XRT_MAX_VIEWS + 1)
+#define RENDER_QUERY_COUNT (2 + 2 * RENDER_MAX_GPU_PASSES)
 #define RENDER_MAX_LAYER_RUNS_COUNT(RENDER_RESOURCES) (RENDER_RESOURCES->view_count)
 
 //! Distortion image dimension in pixels
@@ -330,13 +332,34 @@ render_sub_alloc_ubo_alloc_and_write(struct vk_bundle *vk,
  *
  */
 
-/*!
- * Holds all pools and static resources for rendering.
- */
+//! GPU objects written by one outstanding frame.
+struct render_frame_resources
+{
+	VkCommandPool cmd_pool;
+	VkCommandBuffer cmd;
+	VkQueryPool query_pool;
+	bool profile_passes;
+	uint32_t pass_count;
+	struct
+	{
+		const char *name;
+		uint32_t x, y, z;
+	} passes[RENDER_MAX_GPU_PASSES];
+	VkDescriptorPool descriptor_pool;
+	struct render_buffer gfx_ubo;
+	struct render_buffer layer_ubos[RENDER_MAX_LAYER_RUNS_SIZE];
+	struct render_buffer distortion_ubo;
+	struct render_buffer clear_ubo;
+};
+
+//! Immutable render objects shared by all frame slots.
 struct render_resources
 {
 	//! The count of views that we are rendering to.
 	uint32_t view_count;
+
+	//! The current recording or retirement slot, owned by the compositor thread.
+	struct render_frame_resources *frame;
 
 	//! Vulkan resources.
 	struct vk_bundle *vk;
@@ -348,7 +371,6 @@ struct render_resources
 	//! All shaders loaded.
 	struct render_shaders *shaders;
 
-
 	/*
 	 * Shared pools and caches.
 	 */
@@ -359,17 +381,9 @@ struct render_resources
 	//! Shared for all rendering.
 	VkPipelineCache pipeline_cache;
 
-	VkCommandPool cmd_pool;
-
-	VkQueryPool query_pool;
-
-
 	/*
 	 * Static
 	 */
-
-	//! Command buffer for recording everything.
-	VkCommandBuffer cmd;
 
 	struct
 	{
@@ -388,17 +402,6 @@ struct render_resources
 
 	struct
 	{
-		//! Pool for shaders that uses one ubo and sampler.
-		VkDescriptorPool ubo_and_src_descriptor_pool;
-
-		/*!
-		 * Shared UBO buffer that we sub-allocate out of, this is to
-		 * have fewer buffers that the kernel needs to validate on
-		 * command submission time.
-		 *
-		 * https://registry.khronos.org/vulkan/site/guide/latest/memory_allocation.html
-		 */
-		struct render_buffer shared_ubo;
 
 		struct
 		{
@@ -456,8 +459,6 @@ struct render_resources
 
 	struct
 	{
-		//! Descriptor pool for compute work.
-		VkDescriptorPool descriptor_pool;
 
 		//! The source projection view binding point.
 		uint32_t src_binding;
@@ -488,8 +489,6 @@ struct render_resources
 			//! Size of combined image sampler array
 			uint32_t image_array_size;
 
-			//! Target info.
-			struct render_buffer ubos[RENDER_MAX_LAYER_RUNS_SIZE];
 		} layer;
 
 		struct
@@ -506,8 +505,6 @@ struct render_resources
 			//! Doesn't depend on target so is static.
 			VkPipeline timewarp_pipeline;
 
-			//! Target info.
-			struct render_buffer ubo;
 		} distortion;
 
 		struct
@@ -515,10 +512,6 @@ struct render_resources
 			//! Doesn't depend on target so is static.
 			VkPipeline pipeline;
 
-			//! Target info.
-			struct render_buffer ubo;
-
-			//! @todo other resources
 		} clear;
 	} compute;
 
@@ -559,6 +552,15 @@ render_resources_init(struct render_resources *r,
  *
  * @public @memberof render_resources
  */
+VkResult
+render_frame_commands_init(struct render_resources *r, struct render_frame_resources *frame);
+
+VkResult
+render_frame_resources_init(struct render_resources *r, struct render_frame_resources *frame, bool compute);
+
+void
+render_frame_resources_fini(struct render_resources *r, struct render_frame_resources *frame);
+
 void
 render_resources_fini(struct render_resources *r);
 
@@ -689,6 +691,10 @@ struct render_viewport_data
  */
 struct render_gfx_render_pass
 {
+	bool direct_depth;
+	VkImageView density_view;
+	//! Borrowed full-rate late overlay pass, sharing the primary transient depth.
+	VkRenderPass overlay_pass;
 	struct render_resources *r;
 
 	//! The format of the image(s) we are rendering to.
@@ -736,6 +742,10 @@ struct render_gfx_render_pass
  *
  * @public @memberof render_gfx_render_pass
  */
+VkResult
+render_gfx_create_render_pass(struct vk_bundle *vk, VkFormat format, VkAttachmentLoadOp load_op,
+                              VkImageLayout final_layout, bool direct_depth, bool density, VkRenderPass *out);
+
 bool
 render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
                             struct render_resources *r,
@@ -779,6 +789,10 @@ struct render_gfx_target_resources
 
 	//! Framebuffer for this target, depends on given VkImageView.
 	VkFramebuffer framebuffer;
+	VkFramebuffer overlay_framebuffer;
+	VkImage depth_image;
+	VkDeviceMemory depth_memory;
+	VkImageView depth_view;
 };
 
 /*!
@@ -871,7 +885,7 @@ render_gfx_end(struct render_gfx *render);
  *
  * @public @memberof render_gfx
  */
-void
+VkResult
 render_gfx_fini(struct render_gfx *render);
 
 
@@ -893,7 +907,8 @@ struct render_gfx_mesh_ubo_data
 
 	// Only used for timewarp.
 	struct xrt_normalized_rect pre_transform;
-	struct xrt_matrix_4x4 transform;
+	struct xrt_matrix_4x4 transform_scanout_begin;
+	struct xrt_matrix_4x4 transform_scanout_end;
 };
 
 /*!
@@ -1054,6 +1069,7 @@ render_gfx_layer_quad_alloc_and_write(struct render_gfx *render,
  */
 bool
 render_gfx_begin_target(struct render_gfx *render,
+                        const char *pass_name,
                         struct render_gfx_target_resources *rtr,
                         const VkClearColorValue *color);
 
@@ -1160,6 +1176,7 @@ struct render_compute
 	//! Shared resources.
 	struct render_resources *r;
 
+
 	//! Layer descriptor set.
 	VkDescriptorSet layer_descriptor_sets[RENDER_MAX_LAYER_RUNS_SIZE];
 
@@ -1170,6 +1187,9 @@ struct render_compute
 	 */
 	VkDescriptorSet shared_descriptor_set;
 };
+
+VkResult
+render_log_passes(struct render_resources *r, int64_t frame_id, bool compute);
 
 /*!
  * Push data that is sent to the blit shader.
@@ -1348,7 +1368,7 @@ render_compute_init(struct render_compute *render, struct render_resources *r);
  *
  * @public @memberof render_compute
  */
-void
+VkResult
 render_compute_fini(struct render_compute *render);
 
 /*!

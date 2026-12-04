@@ -201,22 +201,25 @@ submit_semaphore(struct client_vk_compositor *c, xrt_result_t *out_xret)
 }
 
 static bool
+can_submit_fence(const struct vk_bundle *vk)
+{
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
+	return vk->has_KHR_external_fence_fd && vk->external.fence_sync_fd && vk->vkGetFenceFdKHR;
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
+	return vk->external.fence_win32_handle && vk->vkGetFenceWin32HandleKHR;
+#else
+#error "Need port to export fence sync handles"
+#endif
+}
+
+static bool
 submit_fence(struct client_vk_compositor *c, xrt_result_t *out_xret)
 {
 	xrt_graphics_sync_handle_t sync_handle = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
 	struct vk_bundle *vk = &c->vk;
 	VkResult ret;
 
-#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
-	// Using sync fds currently to match OpenGL extension.
-	bool sync_fence = vk->external.fence_sync_fd;
-#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
-	bool sync_fence = vk->external.fence_win32_handle;
-#else
-#error "Need port to export fence sync handles"
-#endif
-
-	if (!sync_fence) {
+	if (!can_submit_fence(vk)) {
 		return false;
 	}
 
@@ -790,7 +793,7 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	return XRT_SUCCESS;
 }
 
-struct client_vk_compositor *
+xrt_result_t
 client_vk_compositor_create(struct xrt_compositor_native *xcn,
                             VkInstance instance,
                             PFN_vkGetInstanceProcAddr getProc,
@@ -804,13 +807,15 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
                             bool debug_utils_enabled,
                             bool renderdoc_enabled,
                             uint32_t queueFamilyIndex,
-                            uint32_t queueIndex)
+                            uint32_t queueIndex,
+                            struct xrt_compositor_vk **out_compositor)
 {
 	COMP_TRACE_MARKER();
 
-	xrt_result_t xret;
+	xrt_result_t xret = XRT_ERROR_VULKAN;
 	VkResult ret;
 	struct client_vk_compositor *c = U_TYPED_CALLOC(struct client_vk_compositor);
+	if (!c) return XRT_ERROR_ALLOCATION;
 
 	c->base.base.get_swapchain_create_properties = client_vk_compositor_get_swapchain_create_properties;
 	c->base.base.create_swapchain = client_vk_swapchain_create;
@@ -865,6 +870,15 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 		goto err_free;
 	}
 
+	bool timeline = vk_can_import_and_export_timeline_semaphore(&c->vk);
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
+	timeline = timeline && c->vk.has_KHR_external_semaphore_fd && c->vk.vkImportSemaphoreFdKHR;
+#endif
+	if (xcn->base.info.requires_external_frame_sync && !timeline && !can_submit_fence(&c->vk)) {
+		xret = XRT_ERROR_FEATURE_NOT_SUPPORTED;
+		goto err_free;
+	}
+
 	ret = vk_init_mutex(&c->vk);
 	if (ret != VK_SUCCESS) {
 		goto err_free;
@@ -877,15 +891,6 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 
 	VK_NAME_COMMAND_POOL(&c->vk, c->pool.pool, "client_vk_compositor command pool");
 
-#ifdef VK_KHR_timeline_semaphore
-	if (vk_can_import_and_export_timeline_semaphore(&c->vk)) {
-		xret = setup_semaphore(c);
-		if (xret != XRT_SUCCESS) {
-			goto err_pool;
-		}
-	}
-#endif
-
 	// Get max texture size.
 	{
 		struct vk_bundle *vk = &c->vk;
@@ -894,26 +899,28 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 		c->base.base.info.max_texture_size = pdp.limits.maxImageDimension2D;
 	}
 
-	if (!c->renderdoc_enabled) {
-		return c;
-	}
-
 	struct vk_bundle *vk = &c->vk;
-	if (!vk->has_EXT_debug_utils) {
-		c->renderdoc_enabled = false;
-		return c;
+	c->renderdoc_enabled = c->renderdoc_enabled && vk->has_EXT_debug_utils;
+	if (c->renderdoc_enabled) {
+		ret = vk_cmd_pool_create_begin_insert_label_and_end_cmd_buffer_locked(
+		    vk, &c->pool, "vr-marker,frame_end,type,application", &c->dcb);
+		if (ret != VK_SUCCESS) {
+			VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_result_string(ret));
+			goto err_pool;
+		}
 	}
 
-	// Create a no-op VkCommandBuffer and submit it to the VkQueue, just for inserting a debug label into
-	// RenderDoc for triggering the capture.
-	ret = vk_cmd_pool_create_begin_insert_label_and_end_cmd_buffer_locked(
-	    vk, &c->pool, "vr-marker,frame_end,type,application", &c->dcb);
-	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_result_string(ret));
-		goto err_pool;
+#ifdef VK_KHR_timeline_semaphore
+	if (timeline) {
+		xret = setup_semaphore(c);
+		if (xret != XRT_SUCCESS) {
+			goto err_pool;
+		}
 	}
+#endif
 
-	return c;
+	*out_compositor = &c->base;
+	return XRT_SUCCESS;
 
 err_pool:
 	vk_cmd_pool_destroy(&c->vk, &c->pool);
@@ -922,5 +929,5 @@ err_mutex:
 err_free:
 	free(c);
 
-	return NULL;
+	return xret;
 }

@@ -22,8 +22,12 @@ set(tests
     tests_vector
     tests_worker
     tests_pose
+    tests_a081_prediction
     tests_vec3_angle
 	)
+if(XRT_BUILD_DRIVER_A081)
+	list(APPEND tests tests_qiyu_controllers)
+endif()
 if(XRT_HAVE_D3D11)
 	list(APPEND tests tests_aux_d3d_d3d11 tests_comp_client_d3d11)
 endif()
@@ -31,7 +35,7 @@ if(XRT_HAVE_D3D12)
 	list(APPEND tests tests_aux_d3d_d3d12 tests_comp_client_d3d12)
 endif()
 if(XRT_HAVE_VULKAN)
-	list(APPEND tests tests_comp_client_vulkan tests_uv_to_tangent)
+	list(APPEND tests tests_comp_client_vulkan tests_comp_layer_image_refs tests_uv_to_tangent tests_vk_immediate_submit)
 endif()
 if(XRT_FEATURE_OPENXR)
 	list(APPEND tests tests_input_transform)
@@ -48,6 +52,10 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 	list(APPEND tests tests_levenbergmarquardt)
 endif()
 
+if(TARGET vultra-direct AND XRT_HAVE_XCB)
+	list(APPEND tests tests_vultra_direct)
+endif()
+
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
 	target_link_libraries(${testname} PRIVATE xrt-external-catch2)
@@ -57,6 +65,22 @@ foreach(testname ${tests})
 endforeach()
 
 # For tests that require more than just aux_util, link those other libs down here.
+if(TARGET tests_vultra_direct)
+	target_link_libraries(tests_vultra_direct PRIVATE vultra-direct Vulkan::Vulkan aux_math base)
+endif()
+
+if(XRT_BUILD_DRIVER_A081)
+	target_include_directories(tests_qiyu_controllers PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/common)
+	target_link_libraries(tests_qiyu_controllers PRIVATE aux_math)
+endif()
+
+if(XRT_BUILD_DRIVER_A081 AND XRT_HAVE_VULKAN)
+	add_executable(a081-optics-samples a081_optics_samples.cpp)
+	target_include_directories(a081-optics-samples PRIVATE ../src/xrt/targets/common)
+	target_link_libraries(a081-optics-samples PRIVATE aux_util comp_render)
+	add_executable(a081-optics-readback a081_optics_readback.cpp)
+	target_link_libraries(a081-optics-readback PRIVATE Vulkan::Vulkan)
+endif()
 
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
@@ -67,6 +91,8 @@ target_link_libraries(tests_quatexpmap PRIVATE aux_math)
 target_link_libraries(tests_rational PRIVATE aux_math)
 target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_pose PRIVATE aux_math)
+target_link_libraries(tests_a081_prediction PRIVATE aux_math)
+target_include_directories(tests_a081_prediction PRIVATE ../src/xrt/targets/common)
 target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
 target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
 target_link_libraries(tests_vec3_angle PRIVATE aux_math)
@@ -97,7 +123,9 @@ if(XRT_HAVE_VULKAN)
 	target_link_libraries(
 		tests_comp_client_vulkan PRIVATE comp_client comp_mock comp_util aux_vk
 		)
+	target_link_libraries(tests_comp_layer_image_refs PRIVATE comp_util aux_vk Vulkan::Vulkan)
 	target_link_libraries(tests_uv_to_tangent PRIVATE comp_render)
+	target_link_libraries(tests_vk_immediate_submit PRIVATE comp_util aux_vk Vulkan::Vulkan)
 endif()
 
 if(XRT_FEATURE_OPENXR)

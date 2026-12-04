@@ -1287,7 +1287,9 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 
 	psvr2_setup_distortion_and_fovs(hmd);
 
-	u_distortion_mesh_fill_in_compute(&hmd->base);
+	if (u_distortion_mesh_fill_in_compute(&hmd->base, NULL) != XRT_SUCCESS) {
+		goto cleanup;
+	}
 
 	const struct xrt_pose slam_correction_pose = SLAM_POSE_CORRECTION;
 	hmd->slam_correction_pose = slam_correction_pose;

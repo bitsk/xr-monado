@@ -583,7 +583,8 @@ pc_predict(struct u_pacing_compositor *upc,
 }
 
 static void
-pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns)
+pc_mark_point(struct u_pacing_compositor *upc, enum u_timing_point point, int64_t frame_id, int64_t when_ns,
+              int64_t image_wait_ns)
 {
 	struct pacing_compositor *pc = pacing_compositor(upc);
 	struct frame *f = get_frame(pc, frame_id);

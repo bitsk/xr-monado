@@ -37,3 +37,29 @@ struct xrt_builder *t_builder_a081_create(void)
 	b->open_system_static_roles = open_system;
 	return &b->base;
 }
+
+extern xrt_result_t qiyu_controller_pair_create(const char *socket_path, struct xrt_tracking_origin *origin,
+                                                struct xrt_device **left, struct xrt_device **right);
+
+static xrt_result_t
+open_native_system(struct xrt_builder *b, cJSON *cfg, struct xrt_prober *p, struct xrt_tracking_origin *origin,
+                   struct xrt_system_devices *s, struct xrt_frame_context *f, struct t_builder_roles_helper *roles)
+{
+	xrt_result_t result = open_system(b, cfg, p, origin, s, f, roles);
+	if (result != XRT_SUCCESS) return result;
+	const char *socket_path = getenv("A081_CONTROLLER_POSE_SOCKET");
+	if (socket_path == NULL) return XRT_SUCCESS; // A head-only session owns no controller producer.
+	result = qiyu_controller_pair_create(socket_path, roles->head->tracking_origin, &roles->left, &roles->right);
+	if (result != XRT_SUCCESS) return result;
+	s->static_xdevs[s->static_xdev_count++] = roles->left;
+	s->static_xdevs[s->static_xdev_count++] = roles->right;
+	return XRT_SUCCESS;
+}
+
+struct xrt_builder *
+t_builder_qiyu_native_create(void)
+{
+	struct t_builder *b = (struct t_builder *)t_builder_a081_create();
+	b->open_system_static_roles = open_native_system;
+	return &b->base;
+}

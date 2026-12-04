@@ -62,10 +62,10 @@ slot_clear_locked(struct multi_compositor *mc, struct multi_layer_slot *slot)
 		u_pa_retired(mc->upa, slot->data.frame_id, now_ns);
 	}
 
-	for (size_t i = 0; i < slot->layer_count; i++) {
-		for (size_t k = 0; k < ARRAY_SIZE(slot->layers[i].xscs); k++) {
-			xrt_swapchain_reference(&slot->layers[i].xscs[k], NULL);
-		}
+	xrt_result_t ret = comp_layer_image_refs_release(&slot->image_refs);
+	if (ret != XRT_SUCCESS) {
+		U_LOG_E("Cannot retire frame %" PRIi64 ": image use release returned %d", slot->data.frame_id, ret);
+		abort();
 	}
 
 	U_ZERO(slot);
@@ -127,7 +127,7 @@ is_pushed_or_waiting_locked(struct multi_compositor *mc)
 	       mc->wait_thread.xcsem != NULL; //
 }
 
-static void
+static xrt_result_t
 wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr)
 {
 	COMP_TRACE_MARKER();
@@ -148,11 +148,12 @@ wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr)
 	xrt_compositor_fence_destroy(xcf_ptr);
 
 	if (ret != XRT_SUCCESS) {
-		U_LOG_E("Fence waiting failed!");
+		U_LOG_E("Fence waiting failed: %d", ret);
 	}
+	return ret;
 }
 
-static void
+static xrt_result_t
 wait_semaphore(struct multi_compositor *mc, struct xrt_compositor_semaphore **xcsem_ptr, uint64_t value)
 {
 	COMP_TRACE_MARKER();
@@ -173,8 +174,9 @@ wait_semaphore(struct multi_compositor *mc, struct xrt_compositor_semaphore **xc
 	xrt_compositor_semaphore_reference(xcsem_ptr, NULL);
 
 	if (ret != XRT_SUCCESS) {
-		U_LOG_E("Semaphore waiting failed!");
+		U_LOG_E("Semaphore waiting failed: %d", ret);
 	}
+	return ret;
 }
 
 static void
@@ -292,24 +294,21 @@ run_func(void *ptr)
 
 		os_thread_helper_unlock(&mc->wait_thread.oth);
 
-		if (xcsem != NULL) {
-			wait_semaphore(mc, &xcsem, value);
-		}
-		if (xcf != NULL) {
-			wait_fence(mc, &xcf);
-		}
-
-		// Sample time outside of lock.
+		xrt_result_t ret = xcsem != NULL ? wait_semaphore(mc, &xcsem, value) : wait_fence(mc, &xcf);
 		int64_t now_ns = os_monotonic_get_ns();
-
 		os_mutex_lock(&mc->msc->list_and_timing_lock);
-		u_pa_mark_gpu_done(mc->upa, frame_id, now_ns);
+		if (ret == XRT_SUCCESS) {
+			u_pa_mark_gpu_done(mc->upa, frame_id, now_ns);
+		} else {
+			slot_clear_locked(mc, &mc->progress);
+		}
 		os_mutex_unlock(&mc->msc->list_and_timing_lock);
-
-		// Wait for the delivery slot.
-		wait_for_scheduled_free(mc);
+		if (ret == XRT_SUCCESS) {
+			wait_for_scheduled_free(mc);
+		}
 
 		os_thread_helper_lock(&mc->wait_thread.oth);
+		mc->wait_thread.result = ret;
 
 		/*
 		 * Finally no longer waiting, this must be done after
@@ -348,14 +347,15 @@ wait_for_wait_thread_locked(struct multi_compositor *mc)
 	}
 }
 
-static void
+static xrt_result_t
 wait_for_wait_thread(struct multi_compositor *mc)
 {
 	os_thread_helper_lock(&mc->wait_thread.oth);
 
 	wait_for_wait_thread_locked(mc);
-
+	xrt_result_t ret = mc->wait_thread.result;
 	os_thread_helper_unlock(&mc->wait_thread.oth);
+	return ret;
 }
 
 static void
@@ -614,7 +614,11 @@ multi_compositor_discard_frame(struct xrt_compositor *xc, int64_t frame_id)
 	int64_t now_ns = os_monotonic_get_ns();
 
 	os_mutex_lock(&mc->msc->list_and_timing_lock);
-	u_pa_mark_discarded(mc->upa, frame_id, now_ns);
+	if (mc->progress.active && mc->progress.data.frame_id == frame_id) {
+		slot_clear_locked(mc, &mc->progress);
+	} else {
+		u_pa_mark_discarded(mc->upa, frame_id, now_ns);
+	}
 	// Need to drop delivered frame as it shouldn't be reused.
 	multi_compositor_retire_delivered_locked(mc, now_ns);
 	os_mutex_unlock(&mc->msc->list_and_timing_lock);
@@ -627,11 +631,6 @@ multi_compositor_layer_begin(struct xrt_compositor *xc, const struct xrt_layer_f
 {
 	struct multi_compositor *mc = multi_compositor(xc);
 
-	// As early as possible.
-	int64_t now_ns = os_monotonic_get_ns();
-	os_mutex_lock(&mc->msc->list_and_timing_lock);
-	u_pa_mark_delivered(mc->upa, data->frame_id, now_ns, data->display_time_ns);
-	os_mutex_unlock(&mc->msc->list_and_timing_lock);
 
 	/*
 	 * We have to block here for the waiting thread to push the last
@@ -643,7 +642,16 @@ multi_compositor_layer_begin(struct xrt_compositor *xc, const struct xrt_layer_f
 	 * the GPU for this frame. This should have very little impact on GPU
 	 * utilisation, if any.
 	 */
-	wait_for_wait_thread(mc);
+	xrt_result_t ret = wait_for_wait_thread(mc);
+	if (ret != XRT_SUCCESS) {
+		return ret;
+	}
+	// As early as possible.
+	int64_t now_ns = os_monotonic_get_ns();
+	os_mutex_lock(&mc->msc->list_and_timing_lock);
+	u_pa_mark_delivered(mc->upa, data->frame_id, now_ns, data->display_time_ns);
+	os_mutex_unlock(&mc->msc->list_and_timing_lock);
+
 
 	assert(mc->progress.layer_count == 0);
 	U_ZERO(&mc->progress);
@@ -655,123 +663,60 @@ multi_compositor_layer_begin(struct xrt_compositor *xc, const struct xrt_layer_f
 }
 
 static xrt_result_t
+push_layer(struct multi_compositor *mc,
+           struct xrt_device *xdev,
+           struct xrt_swapchain **color,
+           struct xrt_swapchain **depth,
+           const struct xrt_layer_data *data)
+{
+	struct multi_layer_slot *slot = &mc->progress;
+	if (xdev == NULL || slot->layer_count >= ARRAY_SIZE(slot->layers)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	xrt_result_t ret = comp_layer_image_refs_add(&slot->image_refs, data, color, depth);
+	if (ret != XRT_SUCCESS) {
+		return ret;
+	}
+	struct multi_layer_entry *layer = &slot->layers[slot->layer_count++];
+	layer->xdev = xdev;
+	layer->data = *data;
+	// The slot owns these pointers through its image references.
+	uint32_t count = data->type == XRT_LAYER_PROJECTION || depth != NULL ? data->view_count : 1;
+	for (uint32_t view = 0; view < count; ++view) {
+		layer->xscs[view] = color[view];
+		if (depth != NULL) {
+			layer->xscs[count + view] = depth[view];
+		}
+	}
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
 multi_compositor_layer_projection(struct xrt_compositor *xc,
                                   struct xrt_device *xdev,
-                                  struct xrt_swapchain *xsc[XRT_MAX_VIEWS],
+                                  struct xrt_swapchain *color[XRT_MAX_VIEWS],
                                   const struct xrt_layer_data *data)
 {
-	struct multi_compositor *mc = multi_compositor(xc);
-	(void)mc;
-
-	size_t index = mc->progress.layer_count++;
-	mc->progress.layers[index].xdev = xdev;
-	for (uint32_t i = 0; i < data->view_count; ++i) {
-		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i], xsc[i]);
-	}
-	mc->progress.layers[index].data = *data;
-
-	return XRT_SUCCESS;
+	return push_layer(multi_compositor(xc), xdev, color, NULL, data);
 }
 
 static xrt_result_t
 multi_compositor_layer_projection_depth(struct xrt_compositor *xc,
                                         struct xrt_device *xdev,
-                                        struct xrt_swapchain *xsc[XRT_MAX_VIEWS],
-                                        struct xrt_swapchain *d_xsc[XRT_MAX_VIEWS],
+                                        struct xrt_swapchain *color[XRT_MAX_VIEWS],
+                                        struct xrt_swapchain *depth[XRT_MAX_VIEWS],
                                         const struct xrt_layer_data *data)
 {
-	struct multi_compositor *mc = multi_compositor(xc);
-
-	size_t index = mc->progress.layer_count++;
-	mc->progress.layers[index].xdev = xdev;
-
-	for (uint32_t i = 0; i < data->view_count; ++i) {
-		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i], xsc[i]);
-		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i + data->view_count], d_xsc[i]);
-	}
-	mc->progress.layers[index].data = *data;
-
-	return XRT_SUCCESS;
+	return push_layer(multi_compositor(xc), xdev, color, depth, data);
 }
 
 static xrt_result_t
-multi_compositor_layer_quad(struct xrt_compositor *xc,
-                            struct xrt_device *xdev,
-                            struct xrt_swapchain *xsc,
-                            const struct xrt_layer_data *data)
+multi_compositor_layer_single(struct xrt_compositor *xc,
+                              struct xrt_device *xdev,
+                              struct xrt_swapchain *xsc,
+                              const struct xrt_layer_data *data)
 {
-	struct multi_compositor *mc = multi_compositor(xc);
-
-	size_t index = mc->progress.layer_count++;
-	mc->progress.layers[index].xdev = xdev;
-	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
-	mc->progress.layers[index].data = *data;
-
-	return XRT_SUCCESS;
-}
-
-static xrt_result_t
-multi_compositor_layer_cube(struct xrt_compositor *xc,
-                            struct xrt_device *xdev,
-                            struct xrt_swapchain *xsc,
-                            const struct xrt_layer_data *data)
-{
-	struct multi_compositor *mc = multi_compositor(xc);
-
-	size_t index = mc->progress.layer_count++;
-	mc->progress.layers[index].xdev = xdev;
-	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
-	mc->progress.layers[index].data = *data;
-
-	return XRT_SUCCESS;
-}
-
-static xrt_result_t
-multi_compositor_layer_cylinder(struct xrt_compositor *xc,
-                                struct xrt_device *xdev,
-                                struct xrt_swapchain *xsc,
-                                const struct xrt_layer_data *data)
-{
-	struct multi_compositor *mc = multi_compositor(xc);
-
-	size_t index = mc->progress.layer_count++;
-	mc->progress.layers[index].xdev = xdev;
-	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
-	mc->progress.layers[index].data = *data;
-
-	return XRT_SUCCESS;
-}
-
-static xrt_result_t
-multi_compositor_layer_equirect1(struct xrt_compositor *xc,
-                                 struct xrt_device *xdev,
-                                 struct xrt_swapchain *xsc,
-                                 const struct xrt_layer_data *data)
-{
-	struct multi_compositor *mc = multi_compositor(xc);
-
-	size_t index = mc->progress.layer_count++;
-	mc->progress.layers[index].xdev = xdev;
-	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
-	mc->progress.layers[index].data = *data;
-
-	return XRT_SUCCESS;
-}
-
-static xrt_result_t
-multi_compositor_layer_equirect2(struct xrt_compositor *xc,
-                                 struct xrt_device *xdev,
-                                 struct xrt_swapchain *xsc,
-                                 const struct xrt_layer_data *data)
-{
-	struct multi_compositor *mc = multi_compositor(xc);
-
-	size_t index = mc->progress.layer_count++;
-	mc->progress.layers[index].xdev = xdev;
-	xrt_swapchain_reference(&mc->progress.layers[index].xscs[0], xsc);
-	mc->progress.layers[index].data = *data;
-
-	return XRT_SUCCESS;
+	return push_layer(multi_compositor(xc), xdev, &xsc, NULL, data);
 }
 
 static xrt_result_t
@@ -783,26 +728,16 @@ multi_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 	struct xrt_compositor_fence *xcf = NULL;
 	int64_t frame_id = mc->progress.data.frame_id;
 
-	do {
-		if (!xrt_graphics_sync_handle_is_valid(sync_handle)) {
-			break;
+	if (xrt_graphics_sync_handle_is_valid(sync_handle)) {
+		xrt_result_t ret = xrt_comp_import_fence(&mc->msc->xcn->base, sync_handle, &xcf);
+		if (ret != XRT_SUCCESS) {
+			u_graphics_sync_unref(&sync_handle);
+			os_mutex_lock(&mc->msc->list_and_timing_lock);
+			slot_clear_locked(mc, &mc->progress);
+			os_mutex_unlock(&mc->msc->list_and_timing_lock);
+			return ret;
 		}
-
-		xrt_result_t xret = xrt_comp_import_fence( //
-		    &mc->msc->xcn->base,                   //
-		    sync_handle,                           //
-		    &xcf);                                 //
-		/*!
-		 * If import_fence succeeded, we have transferred ownership to
-		 * the compositor; no need to do anything more. If the call
-		 * failed we need to close the handle.
-		 */
-		if (xret == XRT_SUCCESS) {
-			break;
-		}
-
-		u_graphics_sync_unref(&sync_handle);
-	} while (false); // Goto without the labels.
+	}
 
 	if (xcf != NULL) {
 		push_fence_to_wait_thread(mc, frame_id, xcf);
@@ -995,11 +930,11 @@ multi_compositor_create(struct multi_system_compositor *msc,
 	mc->base.base.layer_begin = multi_compositor_layer_begin;
 	mc->base.base.layer_projection = multi_compositor_layer_projection;
 	mc->base.base.layer_projection_depth = multi_compositor_layer_projection_depth;
-	mc->base.base.layer_quad = multi_compositor_layer_quad;
-	mc->base.base.layer_cube = multi_compositor_layer_cube;
-	mc->base.base.layer_cylinder = multi_compositor_layer_cylinder;
-	mc->base.base.layer_equirect1 = multi_compositor_layer_equirect1;
-	mc->base.base.layer_equirect2 = multi_compositor_layer_equirect2;
+	mc->base.base.layer_quad = multi_compositor_layer_single;
+	mc->base.base.layer_cube = multi_compositor_layer_single;
+	mc->base.base.layer_cylinder = multi_compositor_layer_single;
+	mc->base.base.layer_equirect1 = multi_compositor_layer_single;
+	mc->base.base.layer_equirect2 = multi_compositor_layer_single;
 	mc->base.base.layer_commit = multi_compositor_layer_commit;
 	mc->base.base.layer_commit_with_semaphore = multi_compositor_layer_commit_with_semaphore;
 	mc->base.base.destroy = multi_compositor_destroy;
@@ -1032,6 +967,7 @@ multi_compositor_create(struct multi_system_compositor *msc,
 		if (mc->msc->clients[i] != NULL) {
 			continue;
 		}
+		mc->session_id = ++msc->last_session_id;
 		mc->msc->clients[i] = mc;
 		break;
 	}

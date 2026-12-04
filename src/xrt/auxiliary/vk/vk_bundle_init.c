@@ -58,6 +58,11 @@ should_skip_optional_device_ext(struct vk_bundle *vk,
                                 struct u_extension_list *optional_device_ext_list,
                                 const char *ext)
 {
+#ifdef VK_EXT_swapchain_maintenance1
+	if (strcmp(ext, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0 && !vk->has_EXT_surface_maintenance1) {
+		return true;
+	}
+#endif
 #ifdef VK_EXT_display_control
 	// only enable VK_EXT_display_control when we enabled VK_EXT_display_surface_counter instance ext
 	if (strcmp(ext, VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME) == 0) {
@@ -602,6 +607,12 @@ filter_device_features(struct vk_bundle *vk,
 	};
 #endif
 
+#ifdef VK_EXT_swapchain_maintenance1
+	VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+	};
+#endif
+
 #if defined(VK_KHR_present_id) && defined(VK_KHR_present_wait)
 	VkPhysicalDevicePresentIdFeaturesKHR present_id_info = {
 	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
@@ -661,6 +672,12 @@ filter_device_features(struct vk_bundle *vk,
 	}
 #endif
 
+#ifdef VK_EXT_swapchain_maintenance1
+	if (vk->has_EXT_swapchain_maintenance1) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&physical_device_features, (VkBaseInStructure *)&maintenance);
+	}
+#endif
+
 #if defined(VK_KHR_present_id) && defined(VK_KHR_present_wait)
 	if (vk->has_KHR_present_wait) {
 		vk_append_to_pnext_chain((VkBaseInStructure *)&physical_device_features,
@@ -715,6 +732,10 @@ filter_device_features(struct vk_bundle *vk,
 	CHECK(timeline_semaphore, timeline_semaphore_info.timelineSemaphore);
 #endif
 
+#ifdef VK_EXT_swapchain_maintenance1
+	CHECK(swapchain_maintenance1, maintenance.swapchainMaintenance1);
+#endif
+
 #if defined(VK_KHR_present_id) && defined(VK_KHR_present_wait)
 	// we need both extensions enabled/functional
 	CHECK(present_wait, present_id_info.presentId && present_wait_info.presentWait);
@@ -732,6 +753,8 @@ filter_device_features(struct vk_bundle *vk,
 	CHECK(ext_fmt_resolve, ext_fmt_resolve_info.externalFormatResolve);
 #endif
 
+	CHECK(sampler_anisotropy, physical_device_features.features.samplerAnisotropy);
+	CHECK(dual_src_blend, physical_device_features.features.dualSrcBlend);
 	CHECK(shader_image_gather_extended, physical_device_features.features.shaderImageGatherExtended);
 
 	CHECK(shader_storage_image_write_without_format,
@@ -829,7 +852,6 @@ vk_select_physical_device(struct vk_bundle *vk, int forced_index)
 
 XRT_CHECK_RESULT VkResult
 vk_create_device(struct vk_bundle *vk,
-                 int forced_index,
                  bool only_compute,
                  VkQueueGlobalPriorityEXT global_priority,
                  struct u_extension_list *required_device_ext_list,
@@ -838,9 +860,6 @@ vk_create_device(struct vk_bundle *vk,
 {
 	struct u_extension_list *device_ext_list = NULL;
 	VkResult ret;
-
-	ret = select_physical_device(vk, forced_index);
-	VK_CHK_WITH_GOTO(ret, "select_physical_device", err_destroy);
 
 	ret = vk_build_device_extensions_with_skip( //
 	    vk,                                     //
@@ -861,9 +880,12 @@ vk_create_device(struct vk_bundle *vk,
 
 	struct vk_device_features device_features = {0};
 	filter_device_features(vk, vk->physical_device, optional_device_features, &device_features);
+	vk->features.sampler_anisotropy = device_features.sampler_anisotropy;
+	vk->features.dual_src_blend = device_features.dual_src_blend;
 	vk->features.timeline_semaphore = device_features.timeline_semaphore;
 	vk->features.synchronization_2 = device_features.synchronization_2;
 	vk->features.present_wait = device_features.present_wait;
+	vk->features.swapchain_maintenance1 = device_features.swapchain_maintenance1;
 	vk->features.video_maintenance_1 = device_features.video_maintenance_1;
 
 
@@ -1016,7 +1038,21 @@ vk_create_device(struct vk_bundle *vk,
 	};
 #endif
 
+	// Only Direct requests EXT_fragment_density_map. WSI scanout is an
+	// ordinary, non-subsampled image and must be legal as a density target.
+	VkPhysicalDeviceFragmentDensityMapFeaturesEXT density = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT,
+	};
+	if (u_extension_list_contains(device_ext_list, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME)) {
+		VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &density};
+		vk->vkGetPhysicalDeviceFeatures2(vk->physical_device, &query);
+		vk->features.direct_density_map = density.fragmentDensityMap && density.fragmentDensityMapNonSubsampledImages;
+		density.fragmentDensityMapDynamic = VK_FALSE;
+	}
+
 	VkPhysicalDeviceFeatures enabled_features = {
+	    .samplerAnisotropy = device_features.sampler_anisotropy,
+	    .dualSrcBlend = device_features.dual_src_blend,
 	    .shaderImageGatherExtended = device_features.shader_image_gather_extended,
 	    .shaderStorageImageWriteWithoutFormat = device_features.shader_storage_image_write_without_format,
 	};
@@ -1030,6 +1066,10 @@ vk_create_device(struct vk_bundle *vk,
 	    .pEnabledFeatures = &enabled_features,
 	};
 
+	if (vk->features.direct_density_map) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&density);
+	}
+
 #ifdef VK_EXT_robustness2
 	if (vk->has_EXT_robustness2) {
 		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&robust_info);
@@ -1039,6 +1079,16 @@ vk_create_device(struct vk_bundle *vk,
 #ifdef VK_KHR_8bit_storage
 	if (vk->has_KHR_8bit_storage) {
 		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&storage_8bit);
+	}
+#endif
+
+#ifdef VK_EXT_swapchain_maintenance1
+	VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+	    .swapchainMaintenance1 = device_features.swapchain_maintenance1,
+	};
+	if (vk->has_EXT_swapchain_maintenance1) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info, (VkBaseInStructure *)&maintenance);
 	}
 #endif
 
@@ -1140,10 +1190,11 @@ vk_init_mutex(struct vk_bundle *vk)
 	for (uint32_t i = 0; i < ARRAY_SIZE(vk->queues); ++i) {
 		struct vk_bundle_queue *q = &vk->queues[i];
 
-		if (os_mutex_init(&q->mutex) < 0) {
+		if (os_mutex_init(&q->mutex) != 0) {
 			VK_ERROR(vk, "failed to initialize queue mutex");
 			return VK_ERROR_INITIALIZATION_FAILED;
 		}
+		vk->initialized_queue_mutexes++;
 	}
 	return VK_SUCCESS;
 }
@@ -1153,8 +1204,8 @@ vk_deinit_mutex(struct vk_bundle *vk)
 {
 	assert(vk != NULL);
 
-	for (uint32_t i = 0; i < ARRAY_SIZE(vk->queues); ++i) {
-		struct vk_bundle_queue *q = &vk->queues[i];
+	while (vk->initialized_queue_mutexes) {
+		struct vk_bundle_queue *q = &vk->queues[--vk->initialized_queue_mutexes];
 		os_mutex_destroy(&q->mutex);
 		q->mutex = (struct os_mutex){0};
 	}

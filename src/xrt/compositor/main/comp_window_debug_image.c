@@ -75,7 +75,7 @@ target_check_ready(struct comp_target *ct)
 	return true; // Always ready.
 }
 
-static void
+static VkResult
 target_create_images(struct comp_target *ct,
                      const struct comp_target_create_images_info *create_info,
                      struct vk_bundle_queue *present_queue)
@@ -142,7 +142,9 @@ target_create_images(struct comp_target *ct,
 	}
 
 	// Do the allocation.
-	comp_scratch_single_images_ensure_mutable(&dit->target, vk, create_info->extent);
+	if (!comp_scratch_single_images_ensure(&dit->target, vk, create_info->extent, true)) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
 
 	// Share the Vulkan handles of images and image views.
 	for (uint32_t i = 0; i < COMP_SCRATCH_NUM_IMAGES; i++) {
@@ -167,6 +169,7 @@ target_create_images(struct comp_target *ct,
 		dit->base.format = VK_FORMAT_R8G8B8A8_SRGB;
 	}
 	dit->base.final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	return VK_SUCCESS;
 }
 
 static bool
@@ -179,7 +182,7 @@ target_has_images(struct comp_target *ct)
 }
 
 static VkResult
-target_acquire(struct comp_target *ct, uint32_t *out_index)
+target_acquire(struct comp_target *ct, uint32_t slot, uint32_t *out_index, uint64_t *wait_ns)
 {
 	struct debug_image_target *dit = (struct debug_image_target *)ct;
 
@@ -240,7 +243,8 @@ target_calc_frame_pacing(struct comp_target *ct,
                          int64_t *out_wake_up_time_ns,
                          int64_t *out_desired_present_time_ns,
                          int64_t *out_present_slop_ns,
-                         int64_t *out_predicted_display_time_ns)
+                         int64_t *out_predicted_display_time_ns,
+                         int64_t *out_predicted_display_period_ns)
 {
 	struct debug_image_target *dit = (struct debug_image_target *)ct;
 
@@ -249,7 +253,6 @@ target_calc_frame_pacing(struct comp_target *ct,
 	int64_t desired_present_time_ns = 0;
 	int64_t present_slop_ns = 0;
 	int64_t predicted_display_time_ns = 0;
-	int64_t predicted_display_period_ns = 0;
 	int64_t min_display_period_ns = 0;
 	int64_t now_ns = os_monotonic_get_ns();
 
@@ -260,7 +263,7 @@ target_calc_frame_pacing(struct comp_target *ct,
 	             &desired_present_time_ns,     //
 	             &present_slop_ns,             //
 	             &predicted_display_time_ns,   //
-	             &predicted_display_period_ns, //
+	             out_predicted_display_period_ns, //
 	             &min_display_period_ns);      //
 
 	*out_frame_id = frame_id;
@@ -271,22 +274,23 @@ target_calc_frame_pacing(struct comp_target *ct,
 }
 
 static void
-target_mark_timing_point(struct comp_target *ct, enum comp_target_timing_point point, int64_t frame_id, int64_t when_ns)
+target_mark_timing_point(struct comp_target *ct, enum comp_target_timing_point point, int64_t frame_id, int64_t when_ns,
+                        int64_t image_wait_ns)
 {
 	struct debug_image_target *dit = (struct debug_image_target *)ct;
 
 	switch (point) {
 	case COMP_TARGET_TIMING_POINT_WAKE_UP:
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_BEGIN: //
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_BEGIN, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_BEGIN, frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN:
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_ns, image_wait_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_END:
-		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_END, frame_id, when_ns);
+		u_pc_mark_point(dit->upc, U_TIMING_POINT_SUBMIT_END, frame_id, when_ns, image_wait_ns);
 		break;
 	default: assert(false);
 	}
@@ -296,6 +300,13 @@ static VkResult
 target_update_timings(struct comp_target *ct)
 {
 	return VK_SUCCESS; // No-op
+}
+
+static void
+target_gpu_complete(struct comp_target *ct, int64_t frame_id, int64_t submit_ns, int64_t complete_ns)
+{
+	struct debug_image_target *dit = (struct debug_image_target *)ct;
+	dit->upc->gpu_complete(dit->upc, frame_id, submit_ns, complete_ns);
 }
 
 static void
@@ -370,6 +381,7 @@ target_create(struct comp_compositor *c)
 	dit->base.calc_frame_pacing = target_calc_frame_pacing;
 	dit->base.mark_timing_point = target_mark_timing_point;
 	dit->base.update_timings = target_update_timings;
+	dit->base.gpu_complete = target_gpu_complete;
 	dit->base.info_gpu = target_info_gpu;
 	dit->base.set_title = target_set_title;
 	dit->base.queue_supports_present = target_queue_supports_present;
@@ -380,7 +392,10 @@ target_create(struct comp_compositor *c)
 
 	// Create the pacer.
 	uint64_t now_ns = os_monotonic_get_ns();
-	u_pc_fake_create(c->settings.nominal_frame_interval_ns, now_ns, &dit->upc);
+	if (u_pc_phase_create(c->settings.nominal_frame_interval_ns, now_ns, &dit->upc) != XRT_SUCCESS) {
+		free(dit);
+		return NULL;
+	}
 
 	// Only inits locking, Vulkan resources inited later.
 	comp_scratch_single_images_init(&dit->target);

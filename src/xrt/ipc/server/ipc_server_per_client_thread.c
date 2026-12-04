@@ -73,16 +73,11 @@ common_shutdown(volatile struct ipc_client_state *ics)
 
 	ipc_message_channel_close((struct ipc_message_channel *)&ics->imc);
 
-	ipc_shmem_destroy((xrt_shmem_handle_t *)&ics->ism_handle, (void **)&ics->server->isms[ics->server_thread_index],
+	const int32_t index = ics->server_thread_index;
+	ipc_shmem_destroy((xrt_shmem_handle_t *)&ics->ism_handle, (void **)&ics->server->isms[index],
 	                  sizeof(struct ipc_shared_memory));
-
-	ics->server->threads[ics->server_thread_index].state = IPC_THREAD_STOPPING;
 	ics->server_thread_index = -1;
 	memset((void *)&ics->client_state, 0, sizeof(struct ipc_app_state));
-
-	// Decrement the connected client counter
-	ics->server->global_state.connected_client_count--;
-
 	os_mutex_unlock(&ics->server->global_state.lock);
 
 
@@ -153,6 +148,14 @@ common_shutdown(volatile struct ipc_client_state *ics)
 	ics->plane_detection_size = 0;
 	ics->plane_detection_count = 0;
 
+	ipc_server_deactivate_session(ics);
+
+	// A reconnect may join the owner of a free slot under this lock.
+	// Publish the slot only after its final use of the shared state.
+	os_mutex_lock(&ics->server->global_state.lock);
+	ics->server->threads[index].state = IPC_THREAD_STOPPING;
+	ics->server->global_state.connected_client_count--;
+
 	// Should we stop the server when a client disconnects?
 	if (ics->server->exit_on_disconnect) {
 		ics->server->running = false;
@@ -166,8 +169,7 @@ common_shutdown(volatile struct ipc_client_state *ics)
 		// We intentionally don't join this thread - it's fire and forget
 	}
 
-
-	ipc_server_deactivate_session(ics);
+	os_mutex_unlock(&ics->server->global_state.lock);
 }
 
 
@@ -199,6 +201,7 @@ setup_epoll(volatile struct ipc_client_state *ics)
 	ret = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_socket, &ev);
 	if (ret < 0) {
 		IPC_ERROR(ics->server, "Error epoll_ctl(listen_socket) failed '%i'.", ret);
+		close(epoll_fd);
 		return ret;
 	}
 
@@ -219,6 +222,8 @@ client_loop(volatile struct ipc_client_state *ics)
 	// Claim the client fd.
 	int epoll_fd = setup_epoll(ics);
 	if (epoll_fd < 0) {
+		ics->server->callbacks->client_disconnected(ics->server, ics->client_state.id, ics->server->callback_data);
+		common_shutdown(ics);
 		return;
 	}
 

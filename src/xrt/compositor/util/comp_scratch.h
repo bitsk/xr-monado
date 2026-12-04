@@ -100,31 +100,16 @@ void
 comp_scratch_single_images_init(struct comp_scratch_single_images *cssi);
 
 /*!
- * Ensure that the scratch images are allocated and match @p extent size, and
- * @p format.
+ * Allocate sRGB color attachments for rendering, sampling and mirror reads.
+ * Storage writers need an additional UNORM view of the same image.
  *
  * @public @memberof comp_scratch_single_images
- *
- * @ingroup comp_util
  */
 bool
 comp_scratch_single_images_ensure(struct comp_scratch_single_images *cssi,
                                   struct vk_bundle *vk,
                                   VkExtent2D extent,
-                                  const VkFormat format);
-
-/*!
- * Ensure that the scratch images are allocated and match @p extent size,
- * the formats it will get is 8bit SRGB formats.
- *
- * @public @memberof comp_scratch_single_images
- *
- * @ingroup comp_util
- */
-bool
-comp_scratch_single_images_ensure_mutable(struct comp_scratch_single_images *cssi,
-                                          struct vk_bundle *vk,
-                                          VkExtent2D extent);
+                                  bool storage);
 
 /*!
  * Free all images allocated, @p init must be called before calling this
@@ -172,15 +157,7 @@ comp_scratch_single_images_get_image(struct comp_scratch_single_images *cssi, ui
 static inline VkImageView
 comp_scratch_single_images_get_sample_view(struct comp_scratch_single_images *cssi, uint32_t index)
 {
-	struct render_scratch_color_image *rsci = &cssi->images[index];
-
-	VkImageView view = rsci->srgb_view;
-	if (view != VK_NULL_HANDLE) {
-		return view;
-	}
-
-	// Fallback to unorm view.
-	return rsci->unorm_view;
+	return cssi->images[index].srgb_view;
 }
 
 /*!
@@ -211,6 +188,9 @@ comp_scratch_single_images_get_storage_view(struct comp_scratch_single_images *c
  */
 void
 comp_scratch_single_images_done(struct comp_scratch_single_images *cssi);
+
+void
+comp_scratch_single_images_publish(struct comp_scratch_single_images *cssi, uint32_t index);
 
 /*!
  * Discard a @p get call, this clears the image debug part causing no image to

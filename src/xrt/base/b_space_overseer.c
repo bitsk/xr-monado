@@ -42,6 +42,7 @@ enum u_space_type
 	U_SPACE_TYPE_NULL,
 	U_SPACE_TYPE_POSE,
 	U_SPACE_TYPE_OFFSET,
+	U_SPACE_TYPE_APP_LOCAL,
 	U_SPACE_TYPE_ROOT,
 
 	/*!
@@ -50,6 +51,12 @@ enum u_space_type
 	 * space as it's parent/next we need a node that can be updated.
 	 */
 	U_SPACE_TYPE_ATTACHABLE,
+};
+
+struct app_home
+{
+	bool active;
+	struct xrt_pose pose;
 };
 
 /*!
@@ -81,6 +88,11 @@ struct u_space
 		{
 			struct xrt_pose pose;
 		} offset;
+		struct
+		{
+			struct xrt_pose launch;
+			const struct app_home *home;
+		} app_local;
 	};
 };
 
@@ -126,6 +138,7 @@ struct b_space_overseer
 	 * Create independent local and local_floor per application
 	 */
 	bool per_app_local_spaces;
+	struct app_home home;
 };
 
 
@@ -318,11 +331,19 @@ notify_ref_space_usage_device(struct b_space_overseer *uso, enum xrt_reference_s
  *
  */
 
+//! App LOCAL and LOCAL_FLOOR share the desktop heading after Home, retaining their individual launch heights.
+static void
+get_app_local_read_locked(const struct u_space *space, struct xrt_pose *out)
+{
+	const struct app_home *home = space->app_local.home;
+	*out = home->active ? home->pose : space->app_local.launch;
+	out->position.y = space->app_local.launch.position.y;
+}
+
 /*!
  * For each space, push the relation of that space and then traverse by calling
  * @p push_then_traverse again with the parent space. That means traverse goes
- * from a leaf space to a the root space, relations are pushed in the same
- * order.
+ * from a leaf space to the root space, relations are pushed in the same order.
  */
 static void
 push_then_traverse(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
@@ -338,6 +359,11 @@ push_then_traverse(struct xrt_relation_chain *xrc, struct u_space *space, int64_
 		m_relation_chain_push_relation(xrc, &xsr);
 	} break;
 	case U_SPACE_TYPE_OFFSET: m_relation_chain_push_pose_if_not_identity(xrc, &space->offset.pose); break;
+	case U_SPACE_TYPE_APP_LOCAL: {
+		struct xrt_pose pose;
+		get_app_local_read_locked(space, &pose);
+		m_relation_chain_push_pose_if_not_identity(xrc, &pose);
+	} break;
 	case U_SPACE_TYPE_ROOT: return;      // Stops the traversing.
 	case U_SPACE_TYPE_ATTACHABLE: break; // No-op
 	}
@@ -361,6 +387,7 @@ traverse_then_push_inverse(struct xrt_relation_chain *xrc, struct u_space *space
 	case U_SPACE_TYPE_NULL: break;
 	case U_SPACE_TYPE_POSE: break;
 	case U_SPACE_TYPE_OFFSET: break;
+	case U_SPACE_TYPE_APP_LOCAL: break;
 	case U_SPACE_TYPE_ROOT: return;      // Stops the traversing.
 	case U_SPACE_TYPE_ATTACHABLE: break; // No-op
 	}
@@ -380,6 +407,11 @@ traverse_then_push_inverse(struct xrt_relation_chain *xrc, struct u_space *space
 		m_relation_chain_push_inverted_relation(xrc, &xsr);
 	} break;
 	case U_SPACE_TYPE_OFFSET: m_relation_chain_push_inverted_pose_if_not_identity(xrc, &space->offset.pose); break;
+	case U_SPACE_TYPE_APP_LOCAL: {
+		struct xrt_pose pose;
+		get_app_local_read_locked(space, &pose);
+		m_relation_chain_push_inverted_pose_if_not_identity(xrc, &pose);
+	} break;
 	case U_SPACE_TYPE_ROOT: assert(false); // Should not get here.
 	case U_SPACE_TYPE_ATTACHABLE: break;   // No-op
 	}
@@ -901,6 +933,15 @@ err_unlock:
 	return XRT_ERROR_RECENTERING_NOT_SUPPORTED;
 }
 
+static struct xrt_space *
+create_app_local_space(struct b_space_overseer *uso, const struct xrt_pose *launch)
+{
+	struct u_space *space = create_space(U_SPACE_TYPE_APP_LOCAL, u_space(uso->base.semantic.root));
+	space->app_local.launch = *launch;
+	space->app_local.home = &uso->home;
+	return &space->base;
+}
+
 static xrt_result_t
 create_local_space(struct xrt_space_overseer *xso,
                    struct xrt_space **out_local_space,
@@ -930,14 +971,8 @@ create_local_space(struct xrt_space_overseer *xso,
 	xsr.pose.orientation.z = 0;
 	math_quat_normalize(&xsr.pose.orientation);
 
-	xrt_result_t xret = XRT_SUCCESS;
-
 	if (out_local_space != NULL) {
-		xret = create_offset_space(xso, xso->semantic.root, &xsr.pose, out_local_space);
-		if (xret != XRT_SUCCESS) {
-			U_LOG_E("Failed to create offset space LOCAL!");
-			return xret;
-		}
+		*out_local_space = create_app_local_space(uso, &xsr.pose);
 	}
 
 	if (out_local_floor_space != NULL) {
@@ -947,14 +982,10 @@ create_local_space(struct xrt_space_overseer *xso,
 		} else {
 			xsr.pose.position.y = 0;
 		}
-		xret = create_offset_space(xso, xso->semantic.root, &xsr.pose, out_local_floor_space);
-		if (xret != XRT_SUCCESS) {
-			U_LOG_E("Failed to create offset space LOCAL_FLOOR!");
-			return xret;
-		}
+		*out_local_floor_space = create_app_local_space(uso, &xsr.pose);
 	}
 
-	return xret;
+	return XRT_SUCCESS;
 }
 
 static xrt_result_t
@@ -1025,9 +1056,8 @@ unlock:
 }
 
 static xrt_result_t
-set_reference_space_offset(struct xrt_space_overseer *xso,
-                           enum xrt_reference_space_type type,
-                           const struct xrt_pose *offset)
+set_reference_offset(struct xrt_space_overseer *xso, enum xrt_reference_space_type type,
+                     const struct xrt_pose *offset, bool home)
 {
 	if (type == XRT_SPACE_REFERENCE_TYPE_LOCAL_FLOOR) {
 		// LOCAL_FLOOR is calculated from LOCAL and STAGE
@@ -1065,6 +1095,10 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
 
 	update_offset_write_locked(us, offset);
 	update_offset_write_locked(ufloor, &floor);
+	if (home) {
+		uso->home.pose = *offset;
+		uso->home.active = true;
+	}
 
 	// Push the events.
 	union xrt_session_event xse = XRT_STRUCT_INIT;
@@ -1101,6 +1135,20 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
 unlock:
 	pthread_rwlock_unlock(&uso->lock);
 	return xret;
+}
+
+static xrt_result_t
+set_reference_space_offset(struct xrt_space_overseer *xso, enum xrt_reference_space_type type,
+                           const struct xrt_pose *offset)
+{
+	return set_reference_offset(xso, type, offset, false);
+}
+
+xrt_result_t
+b_space_overseer_set_local_home(struct xrt_space_overseer *xso, const struct xrt_pose *root_from_home)
+{
+	if (xso->set_reference_space_offset != set_reference_space_offset) return XRT_ERROR_RECENTERING_NOT_SUPPORTED;
+	return set_reference_offset(xso, XRT_SPACE_REFERENCE_TYPE_LOCAL, root_from_home, true);
 }
 
 static xrt_result_t

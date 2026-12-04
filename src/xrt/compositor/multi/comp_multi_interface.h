@@ -16,6 +16,28 @@
 extern "C" {
 #endif
 
+struct comp_layer_image_refs;
+struct comp_multi_direct_layer
+{
+	uint64_t session_id;
+	bool opaque_base;
+};
+#define COMP_MULTI_DIRECT_PROJECTIONS 2
+xrt_result_t
+comp_multi_reserve_direct_projections(struct xrt_system_compositor *sys, struct xrt_compositor *client, uint32_t count);
+
+xrt_result_t
+comp_multi_exit_opaque_session(struct xrt_system_compositor *sys, uint64_t session);
+
+enum comp_multi_clock { COMP_MULTI_RENDER_THREAD, COMP_MULTI_DISPLAY_OWNER };
+
+void
+comp_multi_direct_timing(struct xrt_system_compositor *sys, int64_t display_ns, int64_t period_ns);
+
+xrt_result_t
+comp_multi_display_frame(struct xrt_system_compositor *system, int64_t id, int64_t display_ns,
+                         int64_t period_ns, struct comp_layer_image_refs *refs, struct comp_multi_direct_layer *layers);
+
 struct u_pacing_app_factory;
 
 
@@ -42,7 +64,7 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
                                     struct u_pacing_app_factory *upaf,
                                     comp_multi_view_config_callback_func_t get_view_config_callback,
                                     const struct xrt_system_compositor_info *xsci,
-                                    bool do_warm_start,
+                                    enum comp_multi_clock clock, bool do_warm_start,
                                     struct xrt_system_compositor **out_xsysc);
 
 

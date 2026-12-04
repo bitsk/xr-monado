@@ -121,11 +121,9 @@
  */
 #ifdef XRT_BUILD_DRIVER_A081
 struct xrt_builder *t_builder_a081_create(void);
+struct xrt_builder *t_builder_qiyu_native_create(void);
 #endif
 xrt_builder_create_func_t target_builder_list[] = {
-#ifdef XRT_BUILD_DRIVER_A081
-    t_builder_a081_create,
-#endif
 #ifdef T_BUILDER_QWERTY // High up to override any real hardware.
     t_builder_qwerty_create,
 #endif // T_BUILDER_QWERTY
@@ -290,9 +288,26 @@ xrt_auto_prober_create_func_t target_auto_list[] = {
     NULL, // Terminate
 };
 
+#ifdef XRT_BUILD_DRIVER_A081
+// The OpenVR provider publishes its own controller interface. Only the native
+// instance registers those same physical controllers as XRT devices.
+static struct xrt_prober_entry_lists other_devices = {
+    .builders = target_builder_list,
+    .entries = target_entry_lists,
+};
+static xrt_builder_create_func_t qiyu_openvr_builders[] = {t_builder_a081_create, NULL};
+static xrt_builder_create_func_t qiyu_native_builders[] = {t_builder_qiyu_native_create, NULL};
+struct xrt_prober_entry_lists target_native_lists = {
+    .builders = qiyu_native_builders, .auto_probers = target_auto_list, .next = &other_devices,
+};
+struct xrt_prober_entry_lists target_lists = {
+    .builders = qiyu_openvr_builders, .auto_probers = target_auto_list, .next = &other_devices,
+};
+#else
 struct xrt_prober_entry_lists target_lists = {
     target_builder_list,
     target_entry_lists,
     target_auto_list,
     NULL,
 };
+#endif

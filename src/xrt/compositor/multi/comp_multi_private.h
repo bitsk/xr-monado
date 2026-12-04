@@ -18,6 +18,7 @@
 #include "os/os_threading.h"
 
 #include "util/u_pacing.h"
+#include "util/comp_layer_accum.h"
 
 #include "comp_multi_interface.h"
 
@@ -88,6 +89,7 @@ struct multi_layer_slot
 	struct xrt_layer_frame_data data;
 	uint32_t layer_count;
 	struct multi_layer_entry layers[MULTI_MAX_LAYERS];
+	struct comp_layer_image_refs image_refs;
 	bool active;
 };
 
@@ -106,6 +108,8 @@ struct multi_compositor
 {
 	struct xrt_compositor_native base;
 
+	uint64_t session_id;
+	uint32_t reserved_projections;
 	// Client info.
 	struct xrt_session_info xsi;
 
@@ -134,6 +138,9 @@ struct multi_compositor
 
 	struct
 	{
+		//! Last client sync wait result, protected by oth.
+		xrt_result_t result;
+
 		//! Fence to wait for.
 		struct xrt_compositor_fence *xcf;
 
@@ -324,6 +331,7 @@ struct multi_system_compositor
 {
 	//! Base interface.
 	struct xrt_system_compositor base;
+	uint64_t last_session_id;
 
 	comp_multi_view_config_callback_func_t get_view_config_callback;
 

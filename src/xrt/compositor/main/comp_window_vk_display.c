@@ -15,34 +15,6 @@
 
 /*
  *
- * Private structs
- *
- */
-
-/*!
- * Probed display.
- */
-struct vk_display
-{
-	VkDisplayPropertiesKHR display_properties;
-	VkDisplayKHR display;
-};
-
-/*!
- * Direct mode "window" into a device, using PLATFORM_DISPLAY_KHR.
- *
- * @implements comp_target_swapchain
- */
-struct comp_window_vk_display
-{
-	struct comp_target_swapchain base;
-
-	struct vk_display *displays;
-	uint16_t display_count;
-};
-
-/*
- *
  * Forward declare functions
  *
  */
@@ -52,9 +24,6 @@ comp_window_vk_display_destroy(struct comp_target *ct);
 
 static bool
 comp_window_vk_display_init(struct comp_target *ct);
-
-static struct vk_display *
-comp_window_vk_display_current_display(struct comp_window_vk_display *w);
 
 static bool
 comp_window_vk_display_init_swapchain(struct comp_target *ct, uint32_t width, uint32_t height);
@@ -88,69 +57,28 @@ _update_window_title(struct comp_target *ct, const char *title)
 struct comp_target *
 comp_window_vk_display_create(struct comp_compositor *c)
 {
-	struct comp_window_vk_display *w = U_TYPED_CALLOC(struct comp_window_vk_display);
+	struct comp_target_swapchain *w = U_TYPED_CALLOC(struct comp_target_swapchain);
+	if (w == NULL) return NULL;
 
-	// The display timing code hasn't been tested on vk display and may be broken.
-	comp_target_swapchain_init_and_set_fnptrs(&w->base, COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING);
+	comp_target_swapchain_init_and_set_fnptrs(w, COMP_TARGET_USE_DISPLAY_PHASE);
 
-	w->base.base.name = "VkDisplayKHR";
-	w->base.display = VK_NULL_HANDLE;
-	w->base.base.destroy = comp_window_vk_display_destroy;
-	w->base.base.flush = _flush;
-	w->base.base.init_pre_vulkan = comp_window_vk_display_init;
-	w->base.base.init_post_vulkan = comp_window_vk_display_init_swapchain;
-	w->base.base.set_title = _update_window_title;
-	w->base.base.c = c;
+	w->base.name = "VkDisplayKHR";
+	w->display = VK_NULL_HANDLE;
+	w->base.destroy = comp_window_vk_display_destroy;
+	w->base.flush = _flush;
+	w->base.init_pre_vulkan = comp_window_vk_display_init;
+	w->base.init_post_vulkan = comp_window_vk_display_init_swapchain;
+	w->base.set_title = _update_window_title;
+	w->base.c = c;
 
-	return &w->base.base;
+	return &w->base;
 }
 
 static void
 comp_window_vk_display_destroy(struct comp_target *ct)
 {
-	struct comp_window_vk_display *w_direct = (struct comp_window_vk_display *)ct;
-
-	comp_target_swapchain_cleanup(&w_direct->base);
-
-	for (uint32_t i = 0; i < w_direct->display_count; i++) {
-		struct vk_display *d = &w_direct->displays[i];
-		d->display = VK_NULL_HANDLE;
-	}
-
-	if (w_direct->displays != NULL) {
-		free(w_direct->displays);
-	}
-
+	comp_target_swapchain_cleanup((struct comp_target_swapchain *)ct);
 	free(ct);
-}
-
-static bool
-append_vk_display_entry(struct comp_window_vk_display *w, struct VkDisplayPropertiesKHR *disp)
-{
-	// Make the compositor use this size.
-	comp_target_swapchain_override_extents(&w->base, disp->physicalResolution);
-
-	// Create the entry.
-	struct vk_display d = {
-	    .display_properties = *disp,
-	    .display = disp->display,
-	};
-
-	w->display_count += 1;
-
-	U_ARRAY_REALLOC_OR_FREE(w->displays, struct vk_display, w->display_count);
-
-	if (w->displays == NULL) {
-		COMP_ERROR(w->base.base.c, "Unable to reallocate vk_display displays");
-
-		// Reset the count.
-		w->display_count = 0;
-		return false;
-	}
-
-	w->displays[w->display_count - 1] = d;
-
-	return true;
 }
 
 static void
@@ -169,7 +97,7 @@ print_found_displays(struct comp_compositor *c, struct VkDisplayPropertiesKHR *d
 static bool
 comp_window_vk_display_init(struct comp_target *ct)
 {
-	struct comp_window_vk_display *w_direct = (struct comp_window_vk_display *)ct;
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 	struct vk_bundle *vk = get_vk(ct);
 	VkDisplayPropertiesKHR *display_props = NULL;
 	uint32_t display_count = 0;
@@ -197,40 +125,20 @@ comp_window_vk_display_init(struct comp_target *ct)
 		return false;
 	}
 
-	if (ct->c->settings.vk_display > (int)display_count) {
-		COMP_ERROR(ct->c, "Requested display %d, but only %d found.", ct->c->settings.vk_display,
-		           display_count);
+	int index = ct->c->settings.vk_display;
+	if (index == -1 && display_count == 1) index = 0;
+	if (index < 0 || (uint32_t)index >= display_count) {
+		COMP_ERROR(ct->c, "Cannot select Vulkan display %d from %u displays", index, display_count);
 		print_found_displays(ct->c, display_props, display_count);
 		free(display_props);
 		return false;
 	}
-
-	append_vk_display_entry(w_direct, &display_props[ct->c->settings.vk_display]);
-
-	struct vk_display *d = comp_window_vk_display_current_display(w_direct);
-	if (!d) {
-		COMP_ERROR(ct->c, "display not found!");
-		print_found_displays(ct->c, display_props, display_count);
-		free(display_props);
-		return false;
-	}
-
+	const VkDisplayPropertiesKHR *selected = &display_props[index];
+	cts->display = selected->display;
+	comp_target_swapchain_override_extents(cts, selected->physicalResolution);
+	COMP_INFO(ct->c, "Using Vulkan display %d: %s", index, selected->displayName);
 	free(display_props);
-
 	return true;
-}
-
-static struct vk_display *
-comp_window_vk_display_current_display(struct comp_window_vk_display *w)
-{
-	int index = w->base.base.c->settings.display;
-	if (index == -1)
-		index = 0;
-
-	if (w->display_count <= (uint32_t)index)
-		return NULL;
-
-	return &w->displays[index];
 }
 
 static bool
@@ -250,20 +158,9 @@ init_swapchain(struct comp_target_swapchain *cts, VkDisplayKHR display, uint32_t
 static bool
 comp_window_vk_display_init_swapchain(struct comp_target *ct, uint32_t width, uint32_t height)
 {
-	struct comp_window_vk_display *w_direct = (struct comp_window_vk_display *)ct;
-
-	struct vk_display *d = comp_window_vk_display_current_display(w_direct);
-	if (!d) {
-		COMP_ERROR(ct->c, "display not found.");
-		return false;
-	}
-
-	COMP_DEBUG(ct->c, "Will use display: %s", d->display_properties.displayName);
-
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
-	cts->display = d->display;
 
-	return init_swapchain(&w_direct->base, d->display, width, height);
+	return init_swapchain(cts, cts->display, width, height);
 }
 
 

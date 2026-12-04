@@ -25,6 +25,25 @@ extern "C" {
 
 struct xrt_instance;
 struct ipc_server;
+struct xrt_compositor;
+struct xrt_system;
+struct xrt_system_devices;
+struct xrt_space_overseer;
+struct xrt_system_compositor;
+
+#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+// Borrow an existing display owner's devices, spaces and system for standard OpenXR IPC.
+xrt_result_t
+ipc_server_open_display_owner(struct xrt_instance *instance, struct xrt_system *system,
+                              struct xrt_system_devices *devices, struct xrt_space_overseer *spaces,
+                              struct xrt_system_compositor *compositor,
+                              xrt_result_t (*reserve)(struct xrt_system_compositor *, struct xrt_compositor *, uint32_t),
+                              struct ipc_server **out_server);
+xrt_result_t
+ipc_server_poll_display_owner(struct ipc_server *server);
+void
+ipc_server_close_display_owner(struct ipc_server *server);
+#endif
 
 /*!
  * Information passed into the IPC server main function, used for customization

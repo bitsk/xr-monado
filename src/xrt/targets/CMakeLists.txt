@@ -9,6 +9,10 @@
 add_subdirectory(helpers)
 add_subdirectory(common)
 
+if(XRT_HAVE_LINUX AND XRT_MODULE_COMPOSITOR_MAIN)
+	add_subdirectory(vultra-direct)
+endif()
+
 # Monado management library
 if(XRT_FEATURE_SERVICE AND XRT_HAVE_LINUX)
 	add_subdirectory(libmonado)

@@ -60,17 +60,8 @@ add_format(struct comp_settings *s, VkFormat format)
  */
 
 void
-comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
+comp_settings_set_formats(struct comp_settings *s)
 {
-	int default_framerate = debug_get_num_option_default_framerate();
-
-	uint64_t interval_ns = xdev->hmd->screens[0].nominal_frame_interval_ns;
-	if (interval_ns == 0) {
-		interval_ns = (1000 * 1000 * 1000) / default_framerate;
-	}
-
-	s->use_compute = debug_get_bool_option_compute();
-
 	if (s->use_compute) {
 		// Tested working with a PSVR2 and a patched Mesa. Native format of the PSVR2. 10-bit formats should be
 		// preferred in all cases for lower colour banding.
@@ -127,6 +118,19 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 		// Seen as the only sRGB format on some NVIDIA cards.
 		add_format(s, VK_FORMAT_A8B8G8R8_SRGB_PACK32);
 	}
+}
+
+void
+comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
+{
+	int default_framerate = debug_get_num_option_default_framerate();
+
+	uint64_t interval_ns = xdev->hmd->screens[0].nominal_frame_interval_ns;
+	if (interval_ns == 0) {
+		interval_ns = (1000 * 1000 * 1000) / default_framerate;
+	}
+
+	s->use_compute = debug_get_bool_option_compute();
 
 	s->display = debug_get_num_option_xcb_display();
 	s->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
