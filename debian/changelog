@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr32~lumen14) unstable; urgency=medium
+
+  * Acquire the Direct scan image before waiting for the planned wake.
+
+ -- bits <bigbits@hackx.cc>  Fri, 04 Dec 2026 14:30:26 +0800
+
 monado-xr (25.0.0+xr32~lumen13) unstable; urgency=medium
 
   * Sleep to the Direct pose deadline and report latch and timer overshoot.

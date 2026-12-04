@@ -131,7 +131,7 @@ struct render_slot
 	VkResult result;
 	int64_t frame_id, submit_ns, complete_ns;
 	int64_t direct_wait_entry_ns, direct_wake_target_ns, direct_present_target_ns;
-	int64_t direct_timer_target_ns, direct_timer_return_ns;
+	int64_t direct_timer_target_ns, direct_timer_return_ns, direct_frame_sleep_ns;
 	int64_t direct_pose_ready_ns, direct_pose_target_ns, direct_pose_read_ns, direct_pose_wait_ns;
 	int64_t direct_latch_wake_ns, direct_latch_deadline_ns;
 	uint64_t start_ns, acquired_ns, dispatched_ns, presented_ns, end_ns, reuse_wait_ns, wsi_wait_ns;
@@ -517,14 +517,16 @@ retire_slot(struct comp_renderer *r, struct render_slot *slot, uint32_t index)
 			        slot->frame_id, index, r->slot_count, slot->depth, slot->submit_ns, slot->complete_ns, slot->reuse_wait_ns, slot->wsi_wait_ns);
 			if (c->direct_scene) {
 				fprintf(stderr, "DIRECT_WAIT frame=%" PRIi64 " before_ns=%" PRIi64 " requested_ns=%" PRIi64
-				                " actual_ns=%" PRIu64 " desired_ns=%" PRIi64
-				                " timer_target_ns=%" PRIi64 " timer_return_ns=%" PRIi64
+				                " actual_ns=%" PRIi64 " desired_ns=%" PRIi64
+				                " timer_entry_ns=%" PRIu64 " timer_target_ns=%" PRIi64 " timer_return_ns=%" PRIi64
+				                " frame_sleep_ns=%" PRIi64
 				                " pose_ready_ns=%" PRIi64 " pose_target_ns=%" PRIi64 " pose_read_ns=%" PRIi64
 				                " direct_pose_wait_ns=%" PRIi64 " overshoot_ns=%" PRIi64
 				                " sleep_overshoot_ns=%" PRIi64 " tail_spin_ns=%" PRIi64 "\n",
 				        slot->frame_id, slot->direct_wait_entry_ns, slot->direct_wake_target_ns,
-				        slot->start_ns, slot->direct_present_target_ns,
-				        slot->direct_timer_target_ns, slot->direct_timer_return_ns, slot->direct_pose_ready_ns,
+				        slot->direct_timer_return_ns, slot->direct_present_target_ns, slot->acquired_ns,
+				        slot->direct_timer_target_ns, slot->direct_timer_return_ns, slot->direct_frame_sleep_ns,
+				        slot->direct_pose_ready_ns,
 				        slot->direct_pose_target_ns, slot->direct_pose_read_ns, slot->direct_pose_wait_ns,
 				        MAX(INT64_C(0), slot->direct_pose_read_ns - slot->direct_pose_target_ns),
 				        MAX(INT64_C(0), slot->direct_latch_wake_ns - slot->direct_latch_deadline_ns),
@@ -909,7 +911,8 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	// Intentional waiting for a pose and waits on older images do not
 	// measure the CPU work needed to prepare and record the next frame.
 	comp_target_mark_submit_begin(ct, frame_id, slot->submit_ns,
-	                              slot->reuse_wait_ns + slot->wsi_wait_ns + slot->direct_pose_wait_ns);
+	                              slot->reuse_wait_ns + slot->wsi_wait_ns + slot->direct_frame_sleep_ns +
+	                                  slot->direct_pose_wait_ns);
 
 	// We have now completed the submit, even if we failed.
 	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
@@ -1549,17 +1552,8 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	struct render_slot *slot = &r->slots[r->next_slot];
 	const bool trace_wait = debug_get_bool_option_a081_frame_timing();
 	const int64_t wait_entry = os_monotonic_get_ns();
-	int64_t timer_target = wake, timer_return = wait_entry;
-#ifdef XRT_OS_LINUX
-	ret = sleep_before_direct_prepare(r, wake, wait_entry, &timer_target, &timer_return);
-	if (ret != VK_SUCCESS) return ret;
-#else
-	u_wait_until(&c->base.sleeper, wake);
-	timer_return = os_monotonic_get_ns();
-#endif
-	int64_t now = os_monotonic_get_ns();
-	comp_target_mark_wake_up(ct, c->frame.rendering.id, now);
-	comp_target_mark_begin(ct, c->frame.rendering.id, now);
+	comp_target_mark_wake_up(ct, c->frame.rendering.id, wait_entry);
+	comp_target_mark_begin(ct, c->frame.rendering.id, wait_entry);
 
 	uint64_t reuse_wait = 0, wsi_wait = 0;
 	ret = retire_frames(r, false, &reuse_wait);
@@ -1569,6 +1563,21 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) return ret;
 	r->acquired_buffer = (int32_t)image;
 	if (ret != VK_SUCCESS) return ret; // The caller must reopen and rebind its render pass.
+	// Start the independent slot and WSI waits as soon as the scan is predicted.
+	// If they span our planned wake, their wakeup also suffices for this frame.
+	// Otherwise keep the original absolute timer and its measured delivery guard.
+	const int64_t acquired = os_monotonic_get_ns();
+	int64_t timer_target = wake, timer_return = acquired;
+#ifdef XRT_OS_LINUX
+	ret = sleep_before_direct_prepare(r, wake, acquired, &timer_target, &timer_return);
+	if (ret != VK_SUCCESS) return ret;
+#else
+	if (wake > acquired) {
+		u_wait_until(&c->base.sleeper, wake);
+		timer_return = os_monotonic_get_ns();
+	}
+#endif
+	slot->direct_frame_sleep_ns = timer_return - acquired;
 	slot->direct_wake_target_ns = wake;
 	slot->direct_present_target_ns = desired;
 	slot->direct_pose_ready_ns = slot->direct_pose_target_ns = slot->direct_pose_read_ns = 0;
@@ -1578,10 +1587,10 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 		slot->direct_timer_target_ns = timer_target;
 		slot->direct_timer_return_ns = timer_return;
 	}
-	slot->start_ns = now;
+	slot->start_ns = wait_entry;
 	slot->reuse_wait_ns = reuse_wait;
 	slot->wsi_wait_ns = wsi_wait;
-	slot->acquired_ns = os_monotonic_get_ns();
+	slot->acquired_ns = acquired;
 	c->nr.frame = &slot->resources;
 	slot->gfx.r = &c->nr;
 	if (!render_gfx_begin(&slot->gfx)) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1608,7 +1617,8 @@ comp_direct_prepare_latch(struct comp_renderer *r)
 	// The planned wake covers an entire frame. The preparation CPU budget
 	// has already been spent here. The rest still belongs to GPU and recording.
 	int64_t target = lead < scan ? MIN(wake + r->direct_prepare_budget_ns, ready + scan / 5) : ready;
-	int64_t prepare = ready - slot->start_ns - (int64_t)(slot->wsi_wait_ns + slot->reuse_wait_ns);
+	int64_t prepare = ready - slot->start_ns - (int64_t)(slot->wsi_wait_ns + slot->reuse_wait_ns) -
+	                  slot->direct_frame_sleep_ns;
 	prepare = MIN(prepare, 2 * scan);
 	int64_t previous = r->direct_prepare_budget_ns;
 	r->direct_prepare_budget_ns += (prepare - previous) / (prepare > previous ? 2 : 8);
