@@ -50,6 +50,27 @@ struct vultra_direct
 
 };
 
+// IMU startup can include a per-unit calibration transfer. Keep the desktop
+// visible until the driver actually tracks orientation.
+static bool
+wait_for_ar_tracking(struct xrt_device *head)
+{
+	const unsigned required = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
+	const int64_t deadline = os_monotonic_get_ns() + 2 * U_TIME_1S_IN_NS;
+	while (os_monotonic_get_ns() < deadline) {
+		struct xrt_space_relation pose;
+		xrt_result_t ret = xrt_device_get_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, os_monotonic_get_ns(), &pose);
+		if (ret != XRT_SUCCESS) {
+			U_LOG_E("AR orientation query failed (%d)", ret);
+			return false;
+		}
+		if ((pose.relation_flags & required) == required) return true;
+		os_nanosleep(5 * U_TIME_1MS_IN_NS);
+	}
+	U_LOG_E("No tracked orientation from the glasses within two seconds");
+	return false;
+}
+
 int32_t
 vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessengerCreateInfoEXT *validation,
                    struct vultra_direct **out, struct vultra_direct_gpu *gpu)
@@ -83,6 +104,10 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 	if (ar && d->kms && hmd->views[1].viewport.x_pixels == 0) {
 		U_LOG_E("AR DP requires the glasses to be in side-by-side mode before leasing the connector");
 		ret = VK_ERROR_INCOMPATIBLE_DISPLAY_KHR;
+		goto fail;
+	}
+	if (ar && !wait_for_ar_tracking(head)) {
+		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
 	}
 	const char *window = d->kms ? (ar ? "direct_wayland" : "vk_display") : "x11";
