@@ -88,7 +88,7 @@ struct xreal_air_hmd
 	bool display_on;
 	uint8_t blend_state;
 	uint8_t control_mode;
-	uint8_t imu_stream_state;
+	bool imu_requested;
 
 	enum u_logging_level log_level;
 	uint16_t max_sensor_buffer_size;
@@ -333,14 +333,16 @@ request_sensor_control_get_static_id(struct xreal_air_hmd *hmd)
 	}
 }
 
-static void
-request_sensor_control_start_imu_data(struct xreal_air_hmd *hmd, uint8_t imu_stream_state)
+static bool
+set_imu_stream(struct xreal_air_hmd *hmd, bool enabled)
 {
-	// Request to change the imu stream state.
-
-	if (!send_payload_to_sensor(hmd, XREAL_AIR_MSG_START_IMU_DATA, &imu_stream_state, 1)) {
-		XREAL_AIR_ERROR(hmd, "Failed to send payload for changing the imu stream state! %d", imu_stream_state);
+	uint8_t state = enabled ? 1 : 0;
+	if (!send_payload_to_sensor(hmd, XREAL_AIR_MSG_START_IMU_DATA, &state, 1)) {
+		XREAL_AIR_ERROR(hmd, "Failed to change the IMU stream state to %d", state);
+		return false;
 	}
+	hmd->imu_requested = enabled;
+	return true;
 }
 
 static void
@@ -419,7 +421,7 @@ handle_sensor_control_cal_data_get_next_segment(struct xreal_air_hmd *hmd,
 			hmd->calibration_valid = true;
 
 			// Switch to imu sensor data stream
-			request_sensor_control_start_imu_data(hmd, 0x01);
+			set_imu_stream(hmd, true);
 		}
 
 		// Free calibration buffer.
@@ -433,13 +435,9 @@ handle_sensor_control_cal_data_get_next_segment(struct xreal_air_hmd *hmd,
 }
 
 static void
-handle_sensor_control_start_imu_data(struct xreal_air_hmd *hmd, const struct xreal_air_parsed_sensor_control_data *data)
+handle_sensor_control_start_imu_data(struct xreal_air_hmd *hmd)
 {
-	// Read the imu stream state.
-	const uint8_t imu_stream_state = data->data[0];
-
-	hmd->imu_stream_state = imu_stream_state;
-
+	if (hmd->imu_requested) return;
 	if (hmd->static_id == 0) {
 		request_sensor_control_get_static_id(hmd);
 	} else if ((!hmd->calibration_valid) && (!hmd->calibration_buffer_len)) {
@@ -471,8 +469,6 @@ handle_sensor_control_data_msg(struct xreal_air_hmd *hmd, unsigned char *buffer,
 		return;
 	}
 
-	hmd->imu_stream_state = 0xAA;
-
 	switch (data.msgid) {
 	case XREAL_AIR_MSG_GET_CAL_DATA_LENGTH: handle_sensor_control_get_cal_data_length(hmd, &data); break;
 	case XREAL_AIR_MSG_CAL_DATA_GET_NEXT_SEGMENT:
@@ -481,7 +477,7 @@ handle_sensor_control_data_msg(struct xreal_air_hmd *hmd, unsigned char *buffer,
 	case XREAL_AIR_MSG_ALLOCATE_CAL_DATA_BUFFER: break;
 	case XREAL_AIR_MSG_WRITE_CAL_DATA_SEGMENT: break;
 	case XREAL_AIR_MSG_FREE_CAL_BUFFER: break;
-	case XREAL_AIR_MSG_START_IMU_DATA: handle_sensor_control_start_imu_data(hmd, &data); break;
+	case XREAL_AIR_MSG_START_IMU_DATA: handle_sensor_control_start_imu_data(hmd); break;
 	case XREAL_AIR_MSG_GET_STATIC_ID: handle_sensor_control_get_static_id(hmd, &data); break;
 	default: XREAL_AIR_ERROR(hmd, "Got unknown sensor control data msgid, 0x%02x", data.msgid); break;
 	}
@@ -511,7 +507,6 @@ handle_sensor_msg(struct xreal_air_hmd *hmd, unsigned char *buffer, size_t size)
 	// as a discontinuity, never as an unsigned forward time step.
 	if (sample.timestamp <= hmd->last.timestamp) return;
 	hmd->last = sample;
-	hmd->imu_stream_state = 1;
 	hmd->read.temperature = ((float)sample.temperature) / 132.48f + 25.0f;
 	read_sample_and_apply_calibration(hmd, &sample.sample, &hmd->read.accel, &hmd->read.gyro, &hmd->read.mag);
 	glasses_push(&hmd->tracking, sample.timestamp, 1000.f, hmd->read.accel, hmd->read.gyro);
@@ -564,7 +559,7 @@ read_thread(void *ptr)
 
 	os_thread_helper_lock(&hmd->oth);
 
-	request_sensor_control_start_imu_data(hmd, 0xAA);
+	if (!set_imu_stream(hmd, false)) ret = -1;
 
 	while (os_thread_helper_is_running_locked(&hmd->oth) && ret >= 0) {
 		os_thread_helper_unlock(&hmd->oth);
@@ -904,6 +899,23 @@ control_display_mode(struct xreal_air_hmd *hmd)
  */
 
 static void
+stop_imu(struct xreal_air_hmd *hmd)
+{
+	// 0xAA is a packet header. The command payload is 0 for stop.
+	// Drain already queued samples and consume the acknowledgement before
+	// releasing either HID interface back to the kernel.
+	if (!hmd->imu_requested || !set_imu_stream(hmd, false)) return;
+	const int64_t end = os_monotonic_get_ns() + 500 * U_TIME_1MS_IN_NS;
+	while (os_monotonic_get_ns() < end) {
+		uint8_t buf[SENSOR_BUFFER_SIZE];
+		int n = hid_read_timeout(hmd->hid_sensor, buf, hmd->max_sensor_buffer_size, 20);
+		if (n < 0) break;
+		if (n >= 9 && buf[0] == 0xaa && buf[7] == XREAL_AIR_MSG_START_IMU_DATA && buf[8] == 0) return;
+	}
+	XREAL_AIR_ERROR(hmd, "IMU stop not acknowledged before USB release");
+}
+
+static void
 teardown(struct xreal_air_hmd *hmd)
 {
 	// Stop the variable tracking.
@@ -911,6 +923,7 @@ teardown(struct xreal_air_hmd *hmd)
 
 	// Shutdown the sensor thread early.
 	os_thread_helper_stop_and_wait(&hmd->oth);
+	stop_imu(hmd);
 
 	if (hmd->hid_control != NULL) {
 		hid_close(hmd->hid_control);
@@ -918,7 +931,6 @@ teardown(struct xreal_air_hmd *hmd)
 	}
 
 	if (hmd->hid_sensor != NULL) {
-		if (hmd->imu_stream_state == 1) request_sensor_control_start_imu_data(hmd, 0xAA);
 		hid_close(hmd->hid_sensor);
 		hmd->hid_sensor = NULL;
 	}
@@ -1058,7 +1070,6 @@ xreal_air_hmd_create_device(uint16_t product_id,
 	hmd->display_on = false;
 	hmd->blend_state = XREAL_AIR_BLEND_STATE_DEFAULT;
 	hmd->control_mode = XREAL_AIR_CONTROL_MODE_BRIGHTNESS;
-	hmd->imu_stream_state = 0;
 
 	hmd->calibration_buffer = NULL;
 	hmd->calibration_buffer_len = 0;
