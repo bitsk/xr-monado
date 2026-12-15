@@ -10,7 +10,7 @@ extern "C" {
 
 struct vultra_direct;
 
-enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1, VULTRA_KMS_ATW = 2, VULTRA_XCB_ATW = 3, VULTRA_DISABLE_FFR = 4, VULTRA_REALTIME = 8 };
+enum vultra_direct_target { VULTRA_KMS = 0, VULTRA_XCB = 1, VULTRA_KMS_ATW = 2, VULTRA_XCB_ATW = 3, VULTRA_DISABLE_FFR = 4, VULTRA_REALTIME = 8, VULTRA_AR = 16 };
 
 struct vultra_direct_eye
 {
@@ -136,6 +136,11 @@ vultra_direct_projections(struct vultra_direct *d, const struct vultra_direct_pr
 int32_t
 vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessengerCreateInfoEXT *validation,
                    struct vultra_direct **out, struct vultra_direct_gpu *gpu);
+
+// AR DP returns a borrowed DRM lease and its exact Vulkan mode. The caller
+// must duplicate the descriptor before retaining it beyond this call.
+int32_t
+vultra_direct_ar_lease(struct vultra_direct *d, uint32_t *connector, uint32_t *refresh_millihz);
 
 // Available on the ATW targets only. The borrowed WSI image is valid between
 // begin and present. After a transfer the caller must restore PRESENT_SRC_KHR.

@@ -8,9 +8,11 @@
  * @ingroup comp_main
  */
 
+#include <poll.h>
 #include <xcb/xcb.h>
 #include <xcb/randr.h>
 
+#include "os/os_time.h"
 #include "util/u_misc.h"
 #include "xrt/xrt_compiler.h"
 #include "main/comp_window.h"
@@ -39,6 +41,7 @@ struct comp_window_xcb_display
 		uint16_t width;
 		uint16_t height;
 	} size;
+	uint64_t period_ns;
 };
 
 /*!
@@ -199,6 +202,28 @@ select_new_current_display(struct comp_target *ct)
 }
 
 static bool
+optical_window_ready(struct comp_target *ct)
+{
+	struct comp_window_xcb *w = (struct comp_window_xcb *)ct;
+	xcb_generic_event_t *event;
+	while ((event = xcb_poll_for_event(w->connection))) {
+		uint8_t type = event->response_type & 0x7f;
+		bool done = type == XCB_DESTROY_NOTIFY || type == 0;
+		if (type == XCB_CLIENT_MESSAGE) {
+			const xcb_client_message_event_t *msg = (const void *)event;
+			done = msg->type == w->atom_wm_protocols && msg->data.data32[0] == w->atom_wm_delete_window;
+		}
+		if (type == XCB_CONFIGURE_NOTIFY) {
+			const xcb_configure_notify_event_t *cfg = (const void *)event;
+			done = cfg->width != w->base.override.extent.width || cfg->height != w->base.override.extent.height;
+		}
+		free(event);
+		if (done) return false;
+	}
+	return !xcb_connection_has_error(w->connection);
+}
+
+static bool
 comp_window_xcb_init(struct comp_target *ct)
 {
 	struct comp_window_xcb *w_xcb = (struct comp_window_xcb *)ct;
@@ -210,9 +235,34 @@ comp_window_xcb_init(struct comp_target *ct)
 	xcb_screen_iterator_t iter = xcb_setup_roots_iterator(xcb_get_setup(w_xcb->connection));
 
 	w_xcb->screen = iter.data;
+	bool optical = ct->c->direct_scene && ct->c->xdev->hmd->blend_modes[0] == XRT_BLEND_MODE_ADDITIVE;
+	if (optical) ct->c->settings.fullscreen = true;
 
 	if (ct->c->settings.fullscreen) {
 		comp_window_xcb_get_randr_outputs(w_xcb);
+		if (!w_xcb->display_count) return false;
+
+		if (optical) {
+			int match = -1;
+			for (int i = 0; i < w_xcb->display_count; i++) {
+				const struct comp_window_xcb_display *d = &w_xcb->displays[i];
+				if (ct->c->settings.display != -1 && ct->c->settings.display != i) continue;
+				if (d->size.width != ct->c->settings.preferred.width ||
+				    d->size.height != ct->c->settings.preferred.height || !d->period_ns) continue;
+				if (match >= 0) {
+					COMP_ERROR(ct->c, "Multiple matching outputs. Specify XRT_COMPOSITOR_XCB_DISPLAY");
+					return false;
+				}
+				match = i;
+			}
+			if (match < 0) {
+				COMP_ERROR(ct->c, "No active output matches the glasses' %ux%u transport",
+				           ct->c->settings.preferred.width, ct->c->settings.preferred.height);
+				return false;
+			}
+			ct->c->settings.display = match;
+			ct->c->frame_interval_ns = ct->c->settings.nominal_frame_interval_ns = w_xcb->displays[match].period_ns;
+		}
 
 		if (ct->c->settings.display > (int)w_xcb->display_count - 1) {
 			COMP_DEBUG(ct->c,
@@ -268,8 +318,35 @@ comp_window_xcb_init(struct comp_target *ct)
 	}
 
 	xcb_map_window(w_xcb->connection, w_xcb->window);
+	if (!optical) return true;
 
-	return true;
+	// Xwayland may resize the unmapped client before granting fullscreen.
+	// Wait for the final map before Vulkan queries the surface extent.
+	xcb_flush(w_xcb->connection);
+	struct pollfd fd = {.fd = xcb_get_file_descriptor(w_xcb->connection), .events = POLLIN};
+	int64_t deadline = os_monotonic_get_ns() + 2 * U_TIME_1S_IN_NS;
+	while (os_monotonic_get_ns() < deadline && !xcb_connection_has_error(w_xcb->connection)) {
+		xcb_generic_event_t *event = xcb_poll_for_event(w_xcb->connection);
+		if (!event) {
+			if (poll(&fd, 1, 50) < 0) break;
+			continue;
+		}
+		bool mapped = (event->response_type & 0x7f) == XCB_MAP_NOTIFY;
+		free(event);
+		if (mapped) {
+			xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(
+			    w_xcb->connection, xcb_get_geometry(w_xcb->connection, w_xcb->window), NULL);
+			bool exact = geom && geom->width == extent.width && geom->height == extent.height;
+			free(geom);
+			if (exact) {
+				ct->check_ready = optical_window_ready;
+				return true;
+			}
+			break;
+		}
+	}
+	COMP_ERROR(ct->c, "AR window did not map at its native extent");
+	return false;
 }
 
 static struct comp_window_xcb_display *
@@ -343,6 +420,7 @@ comp_window_xcb_get_randr_outputs(struct comp_window_xcb *w)
 	    xcb_randr_get_screen_resources(w->connection, w->screen->root);
 	xcb_randr_get_screen_resources_reply_t *resources_reply =
 	    xcb_randr_get_screen_resources_reply(w->connection, resources_cookie, NULL);
+	if (!resources_reply) return;
 	xcb_randr_output_t *xcb_outputs = xcb_randr_get_screen_resources_outputs(resources_reply);
 
 	w->display_count = xcb_randr_get_screen_resources_outputs_length(resources_reply);
@@ -357,7 +435,7 @@ comp_window_xcb_get_randr_outputs(struct comp_window_xcb *w)
 		xcb_randr_get_output_info_reply_t *output_reply =
 		    xcb_randr_get_output_info_reply(w->connection, output_cookie, NULL);
 
-		if (output_reply->connection != XCB_RANDR_CONNECTION_CONNECTED || output_reply->crtc == XCB_NONE) {
+		if (!output_reply || output_reply->connection != XCB_RANDR_CONNECTION_CONNECTED || output_reply->crtc == XCB_NONE) {
 			free(output_reply);
 			continue;
 		}
@@ -366,6 +444,10 @@ comp_window_xcb_get_randr_outputs(struct comp_window_xcb *w)
 		    xcb_randr_get_crtc_info(w->connection, output_reply->crtc, XCB_CURRENT_TIME);
 		xcb_randr_get_crtc_info_reply_t *crtc_reply =
 		    xcb_randr_get_crtc_info_reply(w->connection, crtc_cookie, NULL);
+		if (!crtc_reply) {
+			free(output_reply);
+			continue;
+		}
 
 		uint8_t *name = xcb_randr_get_output_info_name(output_reply);
 		int name_len = xcb_randr_get_output_info_name_length(output_reply);
@@ -376,6 +458,14 @@ comp_window_xcb_get_randr_outputs(struct comp_window_xcb *w)
 		    .size = {crtc_reply->width, crtc_reply->height},
 		};
 
+		const xcb_randr_mode_info_t *modes = xcb_randr_get_screen_resources_modes(resources_reply);
+		for (int j = 0; j < xcb_randr_get_screen_resources_modes_length(resources_reply); j++) {
+			if (modes[j].id == crtc_reply->mode && modes[j].dot_clock) {
+				w->displays[i].period_ns = (uint64_t)U_TIME_1S_IN_NS * modes[j].htotal *
+				                           modes[j].vtotal / modes[j].dot_clock;
+				break;
+			}
+		}
 		memcpy(w->displays[i].name, name, name_len);
 		w->displays[i].name[name_len] = '\0';
 

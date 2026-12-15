@@ -12,7 +12,6 @@
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_prober.h"
 
-#include "os/os_hid.h"
 
 #include "util/u_logging.h"
 
@@ -59,9 +58,6 @@ extern "C" {
 
 #define XREAL_AIR_DISPLAY_MODE_2D 0x1
 #define XREAL_AIR_DISPLAY_MODE_3D 0x3
-
-#define XREAL_AIR_TICKS_PER_SECOND (1000.0) // 1 KHz ticks
-#define XREAL_AIR_NS_PER_TICK (1000000)     // Each tick is a millisecond
 
 #define XREAL_AIR_MSG_GET_CAL_DATA_LENGTH 0x14
 #define XREAL_AIR_MSG_CAL_DATA_GET_NEXT_SEGMENT 0x15
@@ -155,8 +151,9 @@ struct xreal_air_parsed_control
  * @ingroup drv_xreal_air
  */
 struct xrt_device *
-xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
-                            struct os_hid_device *control_device,
+xreal_air_hmd_create_device(uint16_t product_id,
+                            int sensor_iface,
+                            int control_iface,
                             enum u_logging_level log_level,
                             uint16_t max_sensor_buffer_size);
 

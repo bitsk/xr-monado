@@ -9,12 +9,11 @@
 
 #include "xrt/xrt_compiler.h"
 
-#include "os/os_hid.h"
 #include "os/os_time.h"
 #include "os/os_threading.h"
 
 #include "math/m_api.h"
-#include "math/m_imu_3dof.h"
+#include "../glasses/glasses.h"
 
 #include "util/u_device.h"
 #include "util/u_distortion_mesh.h"
@@ -22,6 +21,8 @@
 #include "util/u_var.h"
 
 #include "xreal_air_hmd.h"
+#include "xreal_air_interface.h"
+#include <hidapi.h>
 
 #include "math/m_mathinclude.h"
 #include "math/m_relation_history.h"
@@ -51,17 +52,14 @@ struct xreal_air_hmd
 	struct xrt_device base;
 
 	//! Owned by the @ref oth thread.
-	struct os_hid_device *hid_sensor;
+	hid_device *hid_sensor;
 
 	//! Owned and protected by the device_mutex.
-	struct os_hid_device *hid_control;
+	hid_device *hid_control;
 	struct os_mutex device_mutex;
 
 	//! Used to read sensor packets.
 	struct os_thread_helper oth;
-
-	//! Only touched from the sensor thread.
-	timepoint_ns last_sensor_time;
 
 	struct xreal_air_parsed_sensor last;
 
@@ -108,8 +106,7 @@ struct xreal_air_hmd
 		bool calibration;
 	} gui;
 
-	struct m_imu_3dof fusion;
-	struct m_relation_history *relation_hist;
+	struct glasses_tracking tracking;
 };
 
 /*
@@ -203,7 +200,7 @@ send_payload_to_sensor(struct xreal_air_hmd *hmd, uint8_t msgid, const uint8_t *
 	payload[6] = ((packet_len >> 8u) & 0xFFu);
 	payload[7] = msgid;
 
-	memcpy(payload + 8, data, len);
+	if (len) memcpy(payload + 8, data, len);
 
 	const uint32_t checksum = crc32_checksum(payload + 5, packet_len);
 
@@ -212,7 +209,7 @@ send_payload_to_sensor(struct xreal_air_hmd *hmd, uint8_t msgid, const uint8_t *
 	payload[3] = ((checksum >> 16u) & 0xFFu);
 	payload[4] = ((checksum >> 24u) & 0xFFu);
 
-	return os_hid_write(hmd->hid_sensor, payload, payload_len);
+	return hid_write(hmd->hid_sensor, payload, payload_len) == payload_len;
 }
 
 static void
@@ -241,7 +238,7 @@ read_sample_and_apply_calibration(struct xreal_air_hmd *hmd,
 {
 	const float accel_factor = (float)sample->accel_multiplier / (float)sample->accel_divisor;
 	const float gyro_factor = (float)sample->gyro_multiplier / (float)sample->gyro_divisor;
-	const float mag_factor = (float)sample->mag_multiplier / (float)sample->mag_divisor;
+	const float mag_factor = sample->mag_divisor ? (float)sample->mag_multiplier / (float)sample->mag_divisor : 0;
 
 	// Convert from raw values to real ones.
 
@@ -306,60 +303,6 @@ read_sample_and_apply_calibration(struct xreal_air_hmd *hmd,
 }
 
 static void
-update_fusion_locked(struct xreal_air_hmd *hmd, struct xreal_air_parsed_sample *sample, uint64_t timestamp_ns)
-{
-	read_sample_and_apply_calibration(hmd, sample, &hmd->read.accel, &hmd->read.gyro, &hmd->read.mag);
-	m_imu_3dof_update(&hmd->fusion, timestamp_ns, &hmd->read.accel, &hmd->read.gyro);
-}
-
-static void
-update_fusion(struct xreal_air_hmd *hmd, struct xreal_air_parsed_sample *sample, uint64_t timestamp_ns)
-{
-	struct xrt_space_relation rel;
-	U_ZERO(&rel); // Clear out the relation.
-	rel.relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
-	                                                     XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
-
-	os_mutex_lock(&hmd->device_mutex);
-	update_fusion_locked(hmd, sample, timestamp_ns);
-	rel.pose.orientation = hmd->fusion.rot; // We have no tracking, don't return a position.
-	os_mutex_unlock(&hmd->device_mutex);
-
-	m_relation_history_push(hmd->relation_hist, &rel, timestamp_ns);
-}
-
-static uint32_t
-calc_delta_and_handle_rollover(uint32_t next, uint32_t last)
-{
-	uint32_t tick_delta = next - last;
-
-	// The 24-bit tick counter has rolled over,
-	// adjust the "negative" value to be positive.
-	if (tick_delta > 0xffffff) {
-		tick_delta += 0x1000000;
-	}
-
-	return tick_delta;
-}
-
-static timepoint_ns
-ensure_forward_progress_timestamps(struct xreal_air_hmd *hmd, timepoint_ns timestamp_ns)
-{
-	timepoint_ns t = timestamp_ns;
-
-	/*
-	 * This make sure the timestamp is after the last we sent to the fusion,
-	 * but it effectively drops the sample.
-	 */
-	if (hmd->last_sensor_time > t) {
-		t = hmd->last_sensor_time + 1;
-	}
-
-	hmd->last_sensor_time = t;
-	return t;
-}
-
-static void
 request_sensor_control_get_cal_data_length(struct xreal_air_hmd *hmd)
 {
 	// Request calibration data length.
@@ -404,22 +347,19 @@ static void
 handle_sensor_control_get_cal_data_length(struct xreal_air_hmd *hmd,
                                           const struct xreal_air_parsed_sensor_control_data *data)
 {
-	// Read calibration data length.
-	const uint32_t calibration_data_length =
-	    ((data->data[0] << 0u) | (data->data[1] << 8u) | (data->data[2] << 16u) | (data->data[3] << 24u));
+	const uint32_t calibration_data_length = data->data[0] | data->data[1] << 8 | data->data[2] << 16 |
+	                                         (uint32_t)data->data[3] << 24;
+	if (!calibration_data_length || calibration_data_length > 1024 * 1024) {
+		XREAL_AIR_ERROR(hmd, "Invalid calibration size");
+		return;
+	}
 
 	hmd->calibration_buffer_len = calibration_data_length;
 	hmd->calibration_valid = false;
 
-	if (hmd->calibration_buffer_len > 0) {
-		if (hmd->calibration_buffer) {
-			free(hmd->calibration_buffer);
-		}
-
-		// Allocate calibration buffer.
-		hmd->calibration_buffer = U_TYPED_ARRAY_CALLOC(char, hmd->calibration_buffer_len);
-		hmd->calibration_buffer_pos = 0;
-	}
+	free(hmd->calibration_buffer);
+	hmd->calibration_buffer = U_TYPED_ARRAY_CALLOC(char, hmd->calibration_buffer_len);
+	hmd->calibration_buffer_pos = 0;
 
 	if (hmd->calibration_buffer) {
 		request_sensor_control_cal_data_get_next_segment(hmd);
@@ -511,8 +451,8 @@ static void
 handle_sensor_control_get_static_id(struct xreal_air_hmd *hmd, const struct xreal_air_parsed_sensor_control_data *data)
 {
 	// Read the static id.
-	const uint32_t static_id =
-	    ((data->data[0] << 0u) | (data->data[1] << 8u) | (data->data[2] << 16u) | (data->data[3] << 24u));
+	const uint32_t static_id = data->data[0] | data->data[1] << 8 | data->data[2] << 16 |
+	                           (uint32_t)data->data[3] << 24;
 
 	hmd->static_id = static_id;
 
@@ -528,6 +468,7 @@ handle_sensor_control_data_msg(struct xreal_air_hmd *hmd, unsigned char *buffer,
 
 	if (!xreal_air_parse_sensor_control_data_packet(&data, buffer, size, hmd->max_sensor_buffer_size)) {
 		XREAL_AIR_ERROR(hmd, "Could not decode sensor control data packet");
+		return;
 	}
 
 	hmd->imu_stream_state = 0xAA;
@@ -554,43 +495,26 @@ handle_sensor_msg(struct xreal_air_hmd *hmd, unsigned char *buffer, size_t size)
 		return;
 	}
 
-	timepoint_ns now_ns = (timepoint_ns)os_monotonic_get_ns();
-	uint64_t last_timestamp = hmd->last.timestamp;
-
-	if (!xreal_air_parse_sensor_packet(&hmd->last, buffer, size, hmd->max_sensor_buffer_size)) {
-		XREAL_AIR_ERROR(hmd, "Could not decode sensor packet");
-	} else {
-		hmd->imu_stream_state = 0x1;
-	}
-
 	if (!hmd->calibration_valid) {
-		request_sensor_control_start_imu_data(hmd, 0xAA);
-	}
-
-	struct xreal_air_parsed_sensor *s = &hmd->last;
-
-	// According to the ICM-42688-P datasheet: (offset: 25 °C, sensitivity: 132.48 LSB/°C)
-	hmd->read.temperature = ((float)s->temperature) / 132.48f + 25.0f;
-
-	uint32_t delta = calc_delta_and_handle_rollover(s->timestamp, last_timestamp);
-
-	time_duration_ns inter_sample_duration_ns = delta;
-
-	// If this is larger then one second something bad is going on.
-	if (hmd->fusion.state != M_IMU_3DOF_STATE_START &&
-	    inter_sample_duration_ns >= (time_duration_ns)U_TIME_1S_IN_NS) {
-		XREAL_AIR_ERROR(hmd, "Drop packet (sensor too slow): %" PRId64, inter_sample_duration_ns);
+		// Packets may still be queued from a preceding stream.
 		return;
 	}
 
-	// Move it back in time.
-	timepoint_ns timestamp_ns = now_ns - inter_sample_duration_ns;
+	struct xreal_air_parsed_sensor sample;
+	if (!xreal_air_parse_sensor_packet(&sample, buffer, size, hmd->max_sensor_buffer_size) ||
+	    !sample.sample.accel_divisor || !sample.sample.gyro_divisor) {
+		XREAL_AIR_ERROR(hmd, "Invalid IMU report");
+		return;
+	}
 
-	// Make sure timestamps are always after a previous timestamp.
-	timestamp_ns = ensure_forward_progress_timestamps(hmd, timestamp_ns);
-
-	// Update the fusion with the sample.
-	update_fusion(hmd, &s->sample, timestamp_ns);
+	// The device supplies a 64-bit nanosecond clock. Treat a backwards jump
+	// as a discontinuity, never as an unsigned forward time step.
+	if (sample.timestamp <= hmd->last.timestamp) return;
+	hmd->last = sample;
+	hmd->imu_stream_state = 1;
+	hmd->read.temperature = ((float)sample.temperature) / 132.48f + 25.0f;
+	read_sample_and_apply_calibration(hmd, &sample.sample, &hmd->read.accel, &hmd->read.gyro, &hmd->read.mag);
+	glasses_push(&hmd->tracking, sample.timestamp, 1000.f, hmd->read.accel, hmd->read.gyro);
 }
 
 static void
@@ -603,7 +527,7 @@ sensor_clear_queue(struct xreal_air_hmd *hmd)
 		buffer_size = hmd->max_sensor_buffer_size;
 	}
 
-	while (os_hid_read(hmd->hid_sensor, buffer, buffer_size, 0) > 0) {
+	while (hid_read_timeout(hmd->hid_sensor, buffer, buffer_size, 0) > 0) {
 		// Just drop the packets.
 	}
 }
@@ -618,7 +542,7 @@ sensor_read_one_packet(struct xreal_air_hmd *hmd)
 		buffer_size = hmd->max_sensor_buffer_size;
 	}
 
-	int size = os_hid_read(hmd->hid_sensor, buffer, buffer_size, 0);
+	int size = hid_read_timeout(hmd->hid_sensor, buffer, buffer_size, 10);
 	if (size <= 0) {
 		return size;
 	}
@@ -693,7 +617,7 @@ send_payload_to_control(struct xreal_air_hmd *hmd, uint16_t msgid, const uint8_t
 	// Reserved
 	memset(payload + 17, 0, 5);
 
-	memcpy(payload + 22, data, len);
+	if (len) memcpy(payload + 22, data, len);
 
 	const uint32_t checksum = crc32_checksum(payload + 5, packet_len);
 
@@ -702,7 +626,7 @@ send_payload_to_control(struct xreal_air_hmd *hmd, uint16_t msgid, const uint8_t
 	payload[3] = ((checksum >> 16u) & 0xFFu);
 	payload[4] = ((checksum >> 24u) & 0xFFu);
 
-	return os_hid_write(hmd->hid_control, payload, payload_len);
+	return hid_write(hmd->hid_control, payload, payload_len) == payload_len;
 }
 
 static void
@@ -872,6 +796,7 @@ handle_control_msg(struct xreal_air_hmd *hmd, unsigned char *buffer, int size)
 
 	if (!xreal_air_parse_control_packet(&control, buffer, size)) {
 		XREAL_AIR_ERROR(hmd, "Could not decode control packet");
+		return;
 	}
 
 	os_mutex_lock(&hmd->device_mutex);
@@ -884,7 +809,7 @@ control_clear_queue(struct xreal_air_hmd *hmd)
 {
 	uint8_t buffer[CONTROL_BUFFER_SIZE];
 
-	while (os_hid_read(hmd->hid_control, buffer, CONTROL_BUFFER_SIZE, 0) > 0) {
+	while (hid_read_timeout(hmd->hid_control, buffer, CONTROL_BUFFER_SIZE, 0) > 0) {
 		// Just drop the packets.
 	}
 }
@@ -892,10 +817,10 @@ control_clear_queue(struct xreal_air_hmd *hmd)
 static int
 read_one_control_packet(struct xreal_air_hmd *hmd)
 {
-	static uint8_t buffer[CONTROL_BUFFER_SIZE];
+	uint8_t buffer[CONTROL_BUFFER_SIZE];
 	int size = 0;
 
-	size = os_hid_read(hmd->hid_control, buffer, CONTROL_BUFFER_SIZE, 0);
+	size = hid_read_timeout(hmd->hid_control, buffer, CONTROL_BUFFER_SIZE, 0);
 	if (size == 0) {
 		return 0;
 	}
@@ -911,7 +836,7 @@ static bool
 wait_for_brightness(struct xreal_air_hmd *hmd)
 {
 	for (int i = 0; i < 5000; i++) {
-		read_one_control_packet(hmd);
+		if (read_one_control_packet(hmd) < 0) return false;
 
 		if (hmd->state.brightness <= 100) {
 			return true;
@@ -927,7 +852,7 @@ static bool
 wait_for_display_mode(struct xreal_air_hmd *hmd)
 {
 	for (int i = 0; i < 5000; i++) {
-		read_one_control_packet(hmd);
+		if (read_one_control_packet(hmd) < 0) return false;
 
 		if ((hmd->state.display_mode == XREAL_AIR_DISPLAY_MODE_2D) ||
 		    (hmd->state.display_mode == XREAL_AIR_DISPLAY_MODE_3D)) {
@@ -972,50 +897,6 @@ control_display_mode(struct xreal_air_hmd *hmd)
 	return true;
 }
 
-static bool
-switch_display_mode(struct xreal_air_hmd *hmd, uint8_t display_mode)
-{
-	if ((display_mode != XREAL_AIR_DISPLAY_MODE_2D) && (display_mode > XREAL_AIR_DISPLAY_MODE_3D)) {
-		return false;
-	}
-
-	struct u_device_simple_info info;
-	info.display.w_pixels = 1920;
-	info.display.h_pixels = 1080;
-	info.display.w_meters = 0.13f;
-	info.display.h_meters = 0.07f;
-	info.lens_horizontal_separation_meters = 0.13f / 2.0f;
-	info.lens_vertical_position_meters = 0.07f / 2.0f;
-
-	info.display.w_meters *= 2.0f;
-	info.lens_horizontal_separation_meters *= 2.0f;
-
-	if (display_mode == XREAL_AIR_DISPLAY_MODE_3D) {
-		info.display.w_pixels *= 2;
-	}
-
-	info.fov[0] = (float)(46.0 * (M_PI / 180.0));
-	info.fov[1] = (float)(46.0 * (M_PI / 180.0));
-
-	if (!u_device_setup_split_side_by_side(&hmd->base, &info)) {
-		XREAL_AIR_ERROR(hmd, "Failed to setup basic device info");
-		return false;
-	}
-
-	if (display_mode == XREAL_AIR_DISPLAY_MODE_2D) {
-		hmd->base.hmd->views[0].display.w_pixels = info.display.w_pixels;
-		hmd->base.hmd->views[0].viewport.w_pixels = info.display.w_pixels;
-
-		hmd->base.hmd->views[1].display.w_pixels = 1;
-		hmd->base.hmd->views[1].display.h_pixels = 1;
-		hmd->base.hmd->views[1].viewport.x_pixels = info.display.w_pixels;
-		hmd->base.hmd->views[1].viewport.w_pixels = 1;
-		hmd->base.hmd->views[1].viewport.h_pixels = 1;
-	}
-
-	return true;
-}
-
 /*
  *
  * Misc functions.
@@ -1032,19 +913,17 @@ teardown(struct xreal_air_hmd *hmd)
 	os_thread_helper_stop_and_wait(&hmd->oth);
 
 	if (hmd->hid_control != NULL) {
-		os_hid_destroy(hmd->hid_control);
+		hid_close(hmd->hid_control);
 		hmd->hid_control = NULL;
 	}
 
 	if (hmd->hid_sensor != NULL) {
-		os_hid_destroy(hmd->hid_sensor);
+		if (hmd->imu_stream_state == 1) request_sensor_control_start_imu_data(hmd, 0xAA);
+		hid_close(hmd->hid_sensor);
 		hmd->hid_sensor = NULL;
 	}
 
-	m_relation_history_destroy(&hmd->relation_hist);
-
-	// Destroy the fusion.
-	m_imu_3dof_close(&hmd->fusion);
+	glasses_close(&hmd->tracking);
 
 	os_thread_helper_destroy(&hmd->oth);
 	os_mutex_destroy(&hmd->device_mutex);
@@ -1130,31 +1009,7 @@ xreal_air_hmd_get_tracked_pose(struct xrt_device *xdev,
 {
 	struct xreal_air_hmd *hmd = xreal_air_hmd(xdev);
 
-	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
-		U_LOG_XDEV_UNSUPPORTED_INPUT(&hmd->base, hmd->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
-	}
-
-	const enum xrt_space_relation_flags flags = (enum xrt_space_relation_flags)(
-	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
-
-	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
-	relation.relation_flags = flags;
-
-	m_relation_history_get(hmd->relation_hist, at_timestamp_ns, &relation);
-	relation.relation_flags = flags; // Needed after history_get
-
-	*out_relation = relation;
-	struct xrt_quat *orientation = &out_relation->pose.orientation;
-
-	// Make sure that the orientation is valid.
-	if (math_quat_dot(orientation, orientation) > 0.0f) {
-		math_quat_normalize(orientation);
-	} else {
-		orientation->w = 1.0f;
-	}
-
-	return XRT_SUCCESS;
+	return glasses_pose(&hmd->tracking, name, at_timestamp_ns, out_relation);
 }
 
 static void
@@ -1173,8 +1028,9 @@ xreal_air_hmd_destroy(struct xrt_device *xdev)
  */
 
 struct xrt_device *
-xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
-                            struct os_hid_device *control_device,
+xreal_air_hmd_create_device(uint16_t product_id,
+                            int sensor_iface,
+                            int control_iface,
                             enum u_logging_level log_level,
                             uint16_t max_sensor_buffer_size)
 {
@@ -1196,14 +1052,7 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 	hmd->base.supported.orientation_tracking = true;
 	hmd->base.supported.position_tracking = false;
 
-	// Set up display details refresh rate
-	hmd->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 60.0f);
-
-	// Distortion information, fills in xdev->compute_distortion().
-	u_distortion_mesh_set_none(&hmd->base);
-
-	m_imu_3dof_init(&hmd->fusion, M_IMU_3DOF_USE_GRAVITY_DUR_20MS);
-	m_relation_history_create(&hmd->relation_hist);
+	glasses_init(&hmd->tracking);
 
 	hmd->static_id = 0;
 	hmd->display_on = false;
@@ -1222,8 +1071,6 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 	hmd->wants.brightness = 0xFF;
 	hmd->wants.display_mode = 0x00;
 
-	hmd->last.timestamp = 0xFFFFFFFF;
-
 	// Print name
 	snprintf(hmd->base.str, XRT_DEVICE_NAME_LEN, "Xreal Air Glasses");
 	snprintf(hmd->base.serial, XRT_DEVICE_NAME_LEN, "Xreal Air Glasses");
@@ -1232,29 +1079,26 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 	os_mutex_init(&hmd->device_mutex);
 	os_thread_helper_init(&hmd->oth);
 
-	if (!sensor_device) {
+	struct hid_device_info *list = hid_enumerate(XREAL_AIR_VID, product_id);
+	const char *sensor = NULL;
+	const char *control = NULL;
+	for (struct hid_device_info *it = list; it != NULL; it = it->next) {
+		if (it->interface_number == sensor_iface) sensor = it->path;
+		if (it->interface_number == control_iface) control = it->path;
+	}
+	if (sensor && control) {
+		hmd->hid_sensor = hid_open_path(sensor);
+		hmd->hid_control = hid_open_path(control);
+	}
+	hid_free_enumeration(list);
+	if (!hmd->hid_sensor || !hmd->hid_control) {
+		XREAL_AIR_ERROR(hmd, "Cannot open USB HID interfaces %d and %d", sensor_iface, control_iface);
 		goto cleanup;
 	}
-
-	hmd->hid_sensor = sensor_device;
-
-	// Empty the queue
 	sensor_clear_queue(hmd);
-
-	if (!control_device) {
-		goto cleanup;
-	}
-
-	hmd->hid_control = control_device;
-
-	// Empty the queue
 	control_clear_queue(hmd);
 
-	ret = os_thread_helper_start(&hmd->oth, read_thread, (void *)hmd);
-	if (ret < 0) {
-		goto cleanup;
-	}
-
+	// Finish synchronous control transactions before the reader owns either endpoint.
 	if (!control_brightness(hmd) || !control_display_mode(hmd)) {
 		goto cleanup;
 	}
@@ -1263,7 +1107,12 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 	 * Device setup.
 	 */
 
-	if (!switch_display_mode(hmd, hmd->state.display_mode)) {
+	if (!glasses_display(&hmd->base, hmd->state.display_mode == XREAL_AIR_DISPLAY_MODE_3D, 46.f, 60)) {
+		goto cleanup;
+	}
+
+	ret = os_thread_helper_start(&hmd->oth, read_thread, (void *)hmd);
+	if (ret < 0) {
 		goto cleanup;
 	}
 
@@ -1283,7 +1132,7 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 	u_var_add_ro_vec3_f32(hmd, &hmd->read.gyro, "read.gyro");
 	u_var_add_ro_vec3_f32(hmd, &hmd->read.mag, "read.mag");
 	u_var_add_log_level(hmd, &hmd->log_level, "Log level");
-	m_imu_3dof_add_vars(&hmd->fusion, hmd, "Fusion");
+	m_imu_3dof_add_vars(&hmd->tracking.fusion, hmd, "Fusion");
 	u_var_add_gui_header(hmd, &hmd->gui.calibration, "Calibration");
 	u_var_add_ro_u32(hmd, &hmd->calibration_buffer_len, "calibration_buffer_len");
 	u_var_add_ro_u32(hmd, &hmd->calibration_buffer_pos, "calibration_buffer_pos");
@@ -1303,12 +1152,8 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 cleanup:
 	XREAL_AIR_DEBUG(hmd, "NO! :(");
 
-	if (hmd->calibration_buffer) {
-		free(hmd->calibration_buffer);
-	}
-
 	teardown(hmd);
-	free(hmd);
+	u_device_free(&hmd->base);
 
 	return NULL;
 }

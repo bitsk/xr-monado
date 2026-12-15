@@ -77,6 +77,15 @@ struct comp_window_direct_wayland
 	VkDisplayKHR vk_display;
 };
 
+int
+comp_window_direct_wayland_lease(struct comp_target *ct, uint32_t *connector)
+{
+	struct comp_window_direct_wayland *w = (struct comp_window_direct_wayland *)ct;
+	if (!w->lease || !w->selected_connector || w->lease->finished) return -1;
+	*connector = w->selected_connector->id;
+	return w->lease->leased_fd;
+}
+
 static void
 direct_wayland_lease_device_destroy(struct direct_wayland_lease_device *dev)
 {
@@ -115,7 +124,7 @@ comp_window_direct_wayland_destroy(struct comp_target *w)
 	}
 
 	if (w_wayland->lease) {
-		close(w_wayland->lease->leased_fd);
+		if (w_wayland->lease->leased_fd >= 0) close(w_wayland->lease->leased_fd);
 		wp_drm_lease_v1_destroy(w_wayland->lease->lease);
 		free(w_wayland->lease);
 	}
@@ -152,7 +161,6 @@ _lease_finished(void *data, struct wp_drm_lease_v1 *wp_drm_lease_v1)
 
 	COMP_DEBUG(lease->w->base.base.c, "Lease has been closed");
 	lease->finished = true;
-	/* TODO handle graceful shutdown if lease is currently used */
 }
 
 static const struct wp_drm_lease_v1_listener lease_listener = {
@@ -214,13 +222,22 @@ comp_window_direct_wayland_init_swapchain(struct comp_target *w, uint32_t width,
 	return true;
 }
 
+static bool
+direct_wayland_ready(struct comp_target *ct)
+{
+	struct comp_window_direct_wayland *w = (struct comp_window_direct_wayland *)ct;
+	return w->base.surface.handle != VK_NULL_HANDLE && w->selected_connector && w->lease &&
+	       !w->lease->finished && wl_display_get_error(w->display) == 0;
+}
+
 static void
 comp_window_direct_wayland_flush(struct comp_target *w)
 {
 	struct comp_window_direct_wayland *w_wayland = (struct comp_window_direct_wayland *)w;
 
-	while (wl_display_prepare_read(w_wayland->display) != 0)
-		wl_display_dispatch_pending(w_wayland->display);
+	while (wl_display_prepare_read(w_wayland->display) != 0) {
+		if (wl_display_dispatch_pending(w_wayland->display) < 0) return;
+	}
 
 	if (wl_display_flush(w_wayland->display) < 0 && errno != EAGAIN) {
 		wl_display_cancel_read(w_wayland->display);
@@ -283,7 +300,7 @@ _lease_connector_withdrawn(void *data, struct wp_drm_lease_connector_v1 *wp_drm_
 {
 	struct direct_wayland_lease_connector *conn = data;
 	COMP_INFO(conn->w->base.base.c, "Connector %s has been withdrawn by the compositor", conn->name);
-	if (conn == conn->w->selected_connector && !conn->w->lease->lease) {
+	if (conn == conn->w->selected_connector && !conn->w->lease) {
 		conn->w->selected_connector = NULL;
 	}
 }
@@ -338,6 +355,9 @@ _drm_lease_device_released(void *data, struct wp_drm_lease_device_v1 *wp_drm_lea
 		dev->w->selected_device = NULL;
 		dev->w->selected_connector = NULL;
 	}
+	struct direct_wayland_lease_device **link = &dev->w->devices;
+	while (*link && *link != dev) link = &(*link)->next;
+	if (*link) *link = dev->next;
 	direct_wayland_lease_device_destroy(dev);
 }
 
@@ -383,7 +403,7 @@ get_named_connector_or_first(struct comp_window_direct_wayland *w, const char *n
 
 	while (dev) {
 		if (!dev->done) {
-			wl_display_dispatch(w->display);
+			if (wl_display_dispatch(w->display) < 0) return false;
 			continue;
 		}
 		if (dev->connectors) {
@@ -442,6 +462,10 @@ comp_window_direct_wayland_init(struct comp_target *w)
 
 	bool found = get_named_connector_or_first(w_wayland, requested_connector);
 
+	if (w->c->direct_scene && (!requested_connector || !found)) {
+		COMP_ERROR(w->c, "AR DP requires an explicitly offered XRT_COMPOSITOR_WAYLAND_CONNECTOR");
+		return false;
+	}
 	if (!w_wayland->selected_connector) {
 		COMP_INFO(w->c, "Found no connectors available for direct mode");
 		return false;
@@ -508,6 +532,7 @@ comp_window_direct_wayland_create(struct comp_compositor *c)
 	w->base.display = VK_NULL_HANDLE;
 	w->base.base.destroy = comp_window_direct_wayland_destroy;
 	w->base.base.flush = comp_window_direct_wayland_flush;
+	w->base.base.check_ready = direct_wayland_ready;
 	w->base.base.init_pre_vulkan = comp_window_direct_wayland_init;
 	w->base.base.init_post_vulkan = comp_window_direct_wayland_init_swapchain;
 	w->base.base.set_title = _update_window_title;

@@ -594,7 +594,6 @@ static const char *optional_device_extensions[] = {
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
     VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
     VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
-    VK_KHR_MAINTENANCE_1_EXTENSION_NAME,
     VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
 #endif
     VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, //
@@ -728,7 +727,8 @@ compositor_init_vulkan(struct comp_compositor *c)
 	struct u_extension_list_builder *optional_device_ext_builder = u_extension_list_builder_create();
 
 #ifdef XRT_OS_LINUX
-	if (c->direct_scene && strcmp(c->target_factory->identifier, "vk_display") == 0) {
+	if (c->direct_scene && (strcmp(c->target_factory->identifier, "vk_display") == 0 ||
+	                        strcmp(c->target_factory->identifier, "direct_wayland") == 0)) {
 		const char *imports[] = {
 		    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
 		    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,

@@ -73,6 +73,9 @@ extern const struct comp_target_factory comp_target_factory_wayland;
 struct comp_target *
 comp_window_direct_wayland_create(struct comp_compositor *c);
 
+int
+comp_window_direct_wayland_lease(struct comp_target *ct, uint32_t *connector);
+
 extern const struct comp_target_factory comp_target_factory_direct_wayland;
 
 #endif // VK_USE_PLATFORM_WAYLAND_KHR

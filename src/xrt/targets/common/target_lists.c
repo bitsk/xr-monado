@@ -60,6 +60,10 @@
 #include "rift_s/rift_s_interface.h"
 #endif
 
+#ifdef XRT_BUILD_DRIVER_RAYNEO
+#include "rayneo/rayneo_interface.h"
+#endif
+
 #ifdef XRT_BUILD_DRIVER_ROKID
 #include "rokid/rokid_interface.h"
 #endif
@@ -219,6 +223,10 @@ struct xrt_prober_entry target_entry_list[] = {
 #ifdef XRT_BUILD_DRIVER_BLUBUR_S1
     {BLUBUR_S1_VID, BLUBUR_S1_PID, blubur_s1_found, "Blubur S1", "blubur_s1"},
 #endif // XRT_BUILD_DRIVER_BLUBUR_S1
+
+#ifdef XRT_BUILD_DRIVER_RAYNEO
+    {RAYNEO_VID, RAYNEO_PID, rayneo_found, "TCL RayNeo Smart Glasses", "rayneo"},
+#endif
 
 #ifdef XRT_BUILD_DRIVER_ROKID
     {ROKID_VID, ROKID_PID, rokid_found, "Rokid Air or Max", "rokid"},

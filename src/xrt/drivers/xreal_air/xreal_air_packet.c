@@ -11,6 +11,7 @@
 
 #include "xreal_air_hmd.h"
 
+#include "math/m_api.h"
 #include <cjson/cJSON.h>
 #include <string.h>
 
@@ -137,13 +138,13 @@ read_u8_array(const uint8_t **buffer, uint8_t *out_value, size_t num)
  *
  */
 
-static void
+static bool
 read_json_vec3(cJSON *object, const char *const string, struct xrt_vec3 *out_vec3)
 {
 	cJSON *obj_vec3 = cJSON_GetObjectItem(object, string);
 
 	if ((!obj_vec3) || (!cJSON_IsArray(obj_vec3)) || (cJSON_GetArraySize(obj_vec3) != 3)) {
-		return;
+		return false;
 	}
 
 	cJSON *obj_x = cJSON_GetArrayItem(obj_vec3, 0);
@@ -153,15 +154,16 @@ read_json_vec3(cJSON *object, const char *const string, struct xrt_vec3 *out_vec
 	out_vec3->x = (float)cJSON_GetNumberValue(obj_x);
 	out_vec3->y = (float)cJSON_GetNumberValue(obj_y);
 	out_vec3->z = (float)cJSON_GetNumberValue(obj_z);
+	return math_vec3_validate(out_vec3);
 }
 
-static void
+static bool
 read_json_quat(cJSON *object, const char *const string, struct xrt_quat *out_quat)
 {
 	cJSON *obj_quat = cJSON_GetObjectItem(object, string);
 
 	if ((!obj_quat) || (!cJSON_IsArray(obj_quat)) || (cJSON_GetArraySize(obj_quat) != 4)) {
-		return;
+		return false;
 	}
 
 	cJSON *obj_x = cJSON_GetArrayItem(obj_quat, 0);
@@ -173,6 +175,7 @@ read_json_quat(cJSON *object, const char *const string, struct xrt_quat *out_qua
 	out_quat->y = (float)cJSON_GetNumberValue(obj_y);
 	out_quat->z = (float)cJSON_GetNumberValue(obj_z);
 	out_quat->w = (float)cJSON_GetNumberValue(obj_w);
+	return math_quat_validate_within_1_percent(out_quat);
 }
 
 static void
@@ -227,20 +230,23 @@ read_sample(const uint8_t **buffer, struct xreal_air_parsed_sample *sample)
 	read_i15_to_i32(buffer, &sample->mag.z);
 }
 
-static void
+static bool
 parse_calibration_json(struct xreal_air_parsed_calibration *calibration, cJSON *dev1)
 {
-	read_json_vec3(dev1, "accel_bias", &calibration->accel_bias);
-	read_json_quat(dev1, "accel_q_gyro", &calibration->accel_q_gyro);
-	read_json_vec3(dev1, "gyro_bias", &calibration->gyro_bias);
+	if (!read_json_vec3(dev1, "accel_bias", &calibration->accel_bias) ||
+	    !read_json_quat(dev1, "accel_q_gyro", &calibration->accel_q_gyro) ||
+	    !read_json_vec3(dev1, "gyro_bias", &calibration->gyro_bias) ||
+	    !read_json_vec3(dev1, "scale_accel", &calibration->scale_accel) ||
+	    !read_json_vec3(dev1, "scale_gyro", &calibration->scale_gyro)) {
+		return false;
+	}
+
+	// Magnetometer data is optional and is not used for 3DoF fusion.
 	read_json_quat(dev1, "gyro_q_mag", &calibration->gyro_q_mag);
 	read_json_vec3(dev1, "mag_bias", &calibration->mag_bias);
-
-	read_json_vec3(dev1, "scale_accel", &calibration->scale_accel);
-	read_json_vec3(dev1, "scale_gyro", &calibration->scale_gyro);
 	read_json_vec3(dev1, "scale_mag", &calibration->scale_mag);
-
 	read_json_array(dev1, "imu_noises", 4, calibration->imu_noises);
+	return true;
 }
 
 
@@ -263,8 +269,7 @@ xreal_air_parse_calibration_buffer(struct xreal_air_parsed_calibration *calibrat
 		cJSON *dev1 = cJSON_GetObjectItem(imu, "device_1");
 
 		if (dev1) {
-			parse_calibration_json(calibration, dev1);
-			result = true;
+			result = parse_calibration_json(calibration, dev1);
 		}
 	}
 

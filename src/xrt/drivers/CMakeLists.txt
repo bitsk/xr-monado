@@ -289,6 +289,13 @@ if(XRT_BUILD_DRIVER_REMOTE)
 	list(APPEND ENABLED_HEADSET_DRIVERS remote)
 endif()
 
+if(XRT_BUILD_DRIVER_RAYNEO)
+	add_library(drv_rayneo STATIC rayneo/rayneo_hmd.c rayneo/rayneo_interface.h)
+	target_link_libraries(drv_rayneo PRIVATE xrt-interfaces HIDAPI::hidapi aux_util)
+	target_include_directories(drv_rayneo PRIVATE ${HIDAPI_INCLUDE_DIRS})
+	list(APPEND ENABLED_HEADSET_DRIVERS rayneo)
+endif()
+
 if(XRT_BUILD_DRIVER_ROKID)
 	add_library(drv_rokid STATIC rokid/rokid_hmd.c rokid/rokid_interface.h)
 	target_link_libraries(

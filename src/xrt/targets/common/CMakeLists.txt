@@ -186,6 +186,10 @@ if(XRT_BUILD_DRIVER_RIFT_S)
 	target_link_libraries(target_lists PRIVATE drv_rift_s)
 endif()
 
+if(XRT_BUILD_DRIVER_RAYNEO)
+	target_link_libraries(target_lists PRIVATE drv_rayneo)
+endif()
+
 if(XRT_BUILD_DRIVER_ROKID)
 	target_link_libraries(target_lists PRIVATE drv_rokid)
 endif()

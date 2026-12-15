@@ -1477,7 +1477,8 @@ comp_direct_gpu(struct comp_renderer *r, struct vultra_direct_gpu *gpu)
 	    .vertex_count = hmd->distortion.mesh.vertex_count,
 	    .index_count = hmd->distortion.mesh.index_count_total,
 	    .anisotropy = vk->features.sampler_anisotropy ? properties.limits.maxSamplerAnisotropy : 1.0f,
-	    .external_images = strcmp(c->target_factory->identifier, "vk_display") == 0,
+	    .external_images = strcmp(c->target_factory->identifier, "vk_display") == 0 ||
+	                       strcmp(c->target_factory->identifier, "direct_wayland") == 0,
 	    .position_tracking_supported = c->xdev->supported.position_tracking,
 	};
 	struct render_viewport_data views[XRT_MAX_VIEWS];
@@ -1535,6 +1536,15 @@ sleep_before_direct_prepare(struct comp_renderer *r, int64_t wake_ns, int64_t en
 }
 #endif
 
+// An Xwayland present can succeed with SUBOPTIMAL even at the native extent.
+// The optical window tracks ConfigureNotify and rejects actual size changes.
+static bool
+optical_window(struct comp_compositor *c)
+{
+	return c->xdev->hmd->blend_modes[0] == XRT_BLEND_MODE_ADDITIVE &&
+	       strcmp(c->target_factory->identifier, "x11") == 0;
+}
+
 VkResult
 comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out)
 {
@@ -1542,6 +1552,9 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	struct comp_target *ct = c->target;
 	if (r->acquired_buffer >= 0) return VK_ERROR_INITIALIZATION_FAILED;
 	comp_target_flush(ct);
+	if (c->xdev->hmd->blend_modes[0] == XRT_BLEND_MODE_ADDITIVE && !comp_target_check_ready(ct)) {
+		return VK_ERROR_OUT_OF_DATE_KHR;
+	}
 	VkResult ret = comp_target_update_timings(ct);
 	if (ret != VK_SUCCESS) return ret;
 	int64_t wake, period, desired, slop, predicted;
@@ -1562,7 +1575,7 @@ comp_direct_frame_begin(struct comp_renderer *r, struct vultra_direct_frame *out
 	ret = comp_target_acquire(ct, r->next_slot, &image, &wsi_wait);
 	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) return ret;
 	r->acquired_buffer = (int32_t)image;
-	if (ret != VK_SUCCESS) return ret; // The caller must reopen and rebind its render pass.
+	if (ret != VK_SUCCESS && !optical_window(c)) return ret; // Reopen and rebind the render pass.
 	// Start the independent slot and WSI waits as soon as the scan is predicted.
 	// If they span our planned wake, their wakeup also suffices for this frame.
 	// Otherwise keep the original absolute timer and its measured delivery guard.
@@ -1670,7 +1683,7 @@ comp_direct_frame_present(struct comp_renderer *r, uint32_t acquire_count, const
 	slot->presented_ns = slot->end_ns = os_monotonic_get_ns();
 	r->next_slot = (r->next_slot + 1) % r->slot_count;
 	comp_frame_clear_locked(&c->frame.rendering);
-	if (ret != VK_SUCCESS) return ret;
+	if (ret != VK_SUCCESS && !(ret == VK_SUBOPTIMAL_KHR && optical_window(c))) return ret;
 	return comp_target_update_timings(c->target);
 }
 

@@ -12,9 +12,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <wchar.h>
-
-#include "os/os_hid.h"
 
 #include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_prober.h"
@@ -33,7 +30,6 @@
 
 enum u_logging_level xreal_air_log_level;
 
-#define XREAL_AIR_WARN(...) U_LOG_IFL_W(xreal_air_log_level, __VA_ARGS__)
 #define XREAL_AIR_ERROR(...) U_LOG_IFL_E(xreal_air_log_level, __VA_ARGS__)
 
 
@@ -146,7 +142,7 @@ xreal_air_open_system_impl(struct xrt_builder *xb,
 
 	xret = xrt_prober_lock_list(xp, &xpdevs, &xpdev_count);
 	if (xret != XRT_SUCCESS) {
-		goto unlock_and_fail;
+		return xret;
 	}
 
 	struct xrt_prober_device *dev_hmd = NULL;
@@ -166,30 +162,13 @@ xreal_air_open_system_impl(struct xrt_builder *xb,
 		goto unlock_and_fail;
 	}
 
-	struct os_hid_device *hid_handle = NULL;
-	int result = xrt_prober_open_hid_interface(xp, dev_hmd, driver_handle_ifaces[product_index], &hid_handle);
-
-	if (result != 0) {
-		XREAL_AIR_ERROR("Failed to open Xreal Air handle interface");
-		goto unlock_and_fail;
-	}
-
-	struct os_hid_device *hid_control = NULL;
-	result = xrt_prober_open_hid_interface(xp, dev_hmd, driver_control_ifaces[product_index], &hid_control);
-
-	if (result != 0) {
-		os_hid_destroy(hid_handle);
-		XREAL_AIR_ERROR("Failed to open Xreal Air control interface");
-		goto unlock_and_fail;
-	}
-
-	unsigned char hmd_serial_no[XRT_DEVICE_NAME_LEN];
-	result = xrt_prober_get_string_descriptor(xp, dev_hmd, XRT_PROBER_STRING_SERIAL_NUMBER, hmd_serial_no,
-	                                          XRT_DEVICE_NAME_LEN);
-
-	if (result < 0) {
-		XREAL_AIR_WARN("Could not read Xreal Air serial number from USB");
-		snprintf((char *)hmd_serial_no, XRT_DEVICE_NAME_LEN, "Unknown");
+	// HIDAPI enumerates by product. Never pair interfaces from different glasses.
+	for (size_t i = 0; i < xpdev_count; i++) {
+		if (xpdevs[i] != dev_hmd && xpdevs[i]->bus == XRT_BUS_TYPE_USB &&
+		    xpdevs[i]->vendor_id == XREAL_AIR_VID && xpdevs[i]->product_id == dev_hmd->product_id) {
+			XREAL_AIR_ERROR("Multiple matching Xreal glasses connected");
+			goto unlock_and_fail;
+		}
 	}
 
 	xret = xrt_prober_unlock_list(xp, &xpdevs);
@@ -198,7 +177,8 @@ xreal_air_open_system_impl(struct xrt_builder *xb,
 	}
 
 	struct xrt_device *xreal_air_device = xreal_air_hmd_create_device(
-	    hid_handle, hid_control, xreal_air_log_level, driver_max_sensor_buffer_sizes[product_index]);
+	    driver_product_ids[product_index], driver_handle_ifaces[product_index], driver_control_ifaces[product_index],
+	    xreal_air_log_level, driver_max_sensor_buffer_sizes[product_index]);
 
 	if (xreal_air_device == NULL) {
 		XREAL_AIR_ERROR("Failed to initialise Xreal Air driver");

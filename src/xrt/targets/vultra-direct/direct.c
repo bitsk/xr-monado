@@ -54,10 +54,11 @@ int32_t
 vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessengerCreateInfoEXT *validation,
                    struct vultra_direct **out, struct vultra_direct_gpu *gpu)
 {
+	bool ar = ((unsigned)target & VULTRA_AR) != 0;
 	bool ffr = ((unsigned)target & VULTRA_DISABLE_FFR) == 0;
 	bool realtime = ((unsigned)target & VULTRA_REALTIME) != 0;
-	target = (enum vultra_direct_target)((unsigned)target & ~(VULTRA_DISABLE_FFR | VULTRA_REALTIME));
-	if ((unsigned)target > VULTRA_XCB_ATW) return VK_ERROR_INITIALIZATION_FAILED;
+	target = (enum vultra_direct_target)((unsigned)target & ~(VULTRA_DISABLE_FFR | VULTRA_REALTIME | VULTRA_AR));
+	if ((unsigned)target > VULTRA_XCB_ATW || (ar && target >= VULTRA_KMS_ATW)) return VK_ERROR_INITIALIZATION_FAILED;
 	struct vultra_direct *d = calloc(1, sizeof(*d));
 	if (d == NULL) return VK_ERROR_OUT_OF_HOST_MEMORY;
 	d->scene_from_tracking = (struct xrt_pose)XRT_POSE_IDENTITY;
@@ -72,7 +73,20 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
 	}
-	d->c = comp_direct_target_open(head, d->kms ? "vk_display" : "x11", validation, target >= VULTRA_KMS_ATW, ffr, realtime);
+	struct xrt_hmd_parts *hmd = head->hmd;
+	bool additive = hmd && hmd->blend_mode_count && hmd->blend_modes[0] == XRT_BLEND_MODE_ADDITIVE;
+	if (ar != additive) {
+		U_LOG_E("AR targets require optical see-through glasses and an explicit AR session");
+		ret = VK_ERROR_INCOMPATIBLE_DISPLAY_KHR;
+		goto fail;
+	}
+	if (ar && d->kms && hmd->views[1].viewport.x_pixels == 0) {
+		U_LOG_E("AR DP requires the glasses to be in side-by-side mode before leasing the connector");
+		ret = VK_ERROR_INCOMPATIBLE_DISPLAY_KHR;
+		goto fail;
+	}
+	const char *window = d->kms ? (ar ? "direct_wayland" : "vk_display") : "x11";
+	d->c = comp_direct_target_open(head, window, validation, target >= VULTRA_KMS_ATW, ffr, realtime);
 	if (d->c == NULL) {
 		ret = VK_ERROR_INITIALIZATION_FAILED;
 		goto fail;
@@ -82,7 +96,6 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 		ret = VK_ERROR_FEATURE_NOT_PRESENT;
 		goto fail;
 	}
-	struct xrt_hmd_parts *hmd = head->hmd;
 	if (hmd->distortion.mesh.stride != 8 * sizeof(float) || hmd->distortion.mesh.uv_channels_count != 3 ||
 	    hmd->distortion.mesh.index_count_total == 0 || hmd->distortion.mesh.vertex_count == 0) {
 		U_LOG_E("Direct scene requires indexed RGB optical mesh geometry");
@@ -95,6 +108,18 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 fail:
 	vultra_direct_close(d);
 	return ret;
+}
+
+int32_t
+vultra_direct_ar_lease(struct vultra_direct *d, uint32_t *connector, uint32_t *refresh_millihz)
+{
+#ifdef XRT_HAVE_WAYLAND_DIRECT
+	if (d->c->target_factory == &comp_target_factory_direct_wayland) {
+		*refresh_millihz = (uint32_t)(1000000000000LL / d->c->frame_interval_ns);
+		return comp_window_direct_wayland_lease(d->c->target, connector);
+	}
+#endif
+	return -1;
 }
 
 uint32_t
