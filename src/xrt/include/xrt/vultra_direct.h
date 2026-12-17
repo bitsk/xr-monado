@@ -74,6 +74,8 @@ struct vultra_direct_hand
 	struct vultra_direct_controller_ray ray;
 	uint32_t producer_pid;
 	float thumb_index, thumb_middle;
+	// Tip in scene metres and MCP-to-tip displacement. Zero axis for a curled finger.
+	float index_tip[3], index_axis[3];
 };
 
 // Read one observation for both hands. Returns a bit per valid hand, or a

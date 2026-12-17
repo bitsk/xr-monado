@@ -70,6 +70,18 @@ optical_reader_sample(optical_reader *reader, const xrt_pose *scene, vultra_dire
 		hand.producer_pid = packet.producer_pid;
 		hand.thumb_index = distance(lm[0], lm[1]) / width;
 		hand.thumb_middle = distance(lm[0], lm[2]) / width;
+		const float chain = distance(lm[8], lm[9]) + distance(lm[9], lm[10]) + distance(lm[10], lm[1]);
+		if (chain > 0.025f && chain < 0.15f && distance(lm[8], lm[1]) >= 0.88f * chain) {
+			const xrt_vec3 from{lm[1][0], lm[1][1], lm[1][2]};
+			const xrt_vec3 axis{lm[1][0] - lm[8][0], lm[1][1] - lm[8][1], lm[1][2] - lm[8][2]};
+			xrt_vec3 tip, pointing;
+			math_pose_transform_point(scene, &from, &tip);
+			math_quat_rotate_vec3(&scene->orientation, &axis, &pointing);
+			const float position[] = {tip.x, tip.y, tip.z};
+			const float delta[] = {pointing.x, pointing.y, pointing.z};
+			std::memcpy(hand.index_tip, position, sizeof(position));
+			std::memcpy(hand.index_axis, delta, sizeof(delta));
+		}
 		auto &ray = hand.ray;
 		ray.received_ns = now - (boot - packet.decoded_boottime_ns);
 		ray.expires_ns = now + (packet.valid_until_boottime_ns - boot);
