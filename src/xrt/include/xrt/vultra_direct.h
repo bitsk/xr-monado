@@ -67,6 +67,20 @@ struct vultra_direct_controller_ray
 	uint32_t secondary, thumb_click, back, stick_valid;
 };
 
+// A live optical sample in the same recentered space as the controller rays.
+// Distances are normalized by palm width. The trigger is the learned pinch.
+struct vultra_direct_hand
+{
+	struct vultra_direct_controller_ray ray;
+	uint32_t producer_pid;
+	float thumb_index, thumb_middle;
+};
+
+// Read one observation for both hands. Returns a bit per valid hand, or a
+// negative error for an incompatible caller or unconfigured hand source.
+int32_t
+vultra_direct_read_hands(struct vultra_direct *d, uint32_t bytes, struct vultra_direct_hand hands[2]);
+
 // Bit 0: supported on the native scanout format. Bit 1: density map attached.
 uint32_t
 vultra_direct_ffr_state(struct vultra_direct *d);

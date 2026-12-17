@@ -18,6 +18,7 @@
 #include "vk/vk_cmd_pool.h"
 #ifdef XRT_BUILD_DRIVER_A081
 #include "../common/qiyu_controller_ray.h"
+#include "hands.h"
 #include "../common/a081_atw.h"
 #endif
 #include "math/m_api.h"
@@ -28,6 +29,9 @@
 struct vultra_direct
 {
 	bool kms;
+#ifdef XRT_BUILD_DRIVER_A081
+	struct optical_reader *hands;
+#endif
 	bool hold_inputs;
 	bool prepared_pose;
 	bool replay_clients;
@@ -84,6 +88,17 @@ vultra_direct_open(enum vultra_direct_target target, const VkDebugUtilsMessenger
 	if (d == NULL) return VK_ERROR_OUT_OF_HOST_MEMORY;
 	d->scene_from_tracking = (struct xrt_pose)XRT_POSE_IDENTITY;
 	d->kms = target == VULTRA_KMS || target == VULTRA_KMS_ATW;
+#ifdef XRT_BUILD_DRIVER_A081
+	const char *hand_socket = getenv("XR_HAND_STATE_SOCKET");
+	if (d->kms && !ar && hand_socket && *hand_socket) {
+		d->hands = optical_reader_create(hand_socket);
+		if (!d->hands) {
+			U_LOG_E("Invalid optical hand endpoint or reader allocation failed");
+			free(d);
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
+	}
+#endif
 	struct xrt_instance_info info = {.app_info.application_name = "Vultra-Direct"};
 	int32_t ret = xrt_instance_create(&info, &d->instance);
 	if (ret != XRT_SUCCESS) goto fail;
@@ -192,6 +207,17 @@ vultra_direct_read_controller_actions(struct vultra_direct *d, uint32_t hand, ui
 	}
 #endif
 	return 0;
+}
+
+int32_t
+vultra_direct_read_hands(struct vultra_direct *d, uint32_t bytes, struct vultra_direct_hand hands[2])
+{
+#ifdef XRT_BUILD_DRIVER_A081
+	if (d && d->hands && !d->replay_clients && hands && bytes == 2 * sizeof(*hands)) {
+		return optical_reader_sample(d->hands, &d->scene_from_tracking, hands);
+	}
+#endif
+	return XRT_ERROR_INPUT_UNSUPPORTED;
 }
 
 int32_t
@@ -567,6 +593,9 @@ void
 vultra_direct_close(struct vultra_direct *d)
 {
 	if (d->ipc) ipc_server_close_display_owner(d->ipc);
+#ifdef XRT_BUILD_DRIVER_A081
+	optical_reader_destroy(d->hands);
+#endif
 	if (comp_layer_image_refs_release(&d->frame_images) != XRT_SUCCESS) abort();
 	if (d->clients) xrt_syscomp_destroy(&d->clients);
 	else if (d->c) d->c->base.base.base.destroy(&d->c->base.base.base);
