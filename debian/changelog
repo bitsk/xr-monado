@@ -1,3 +1,9 @@
+monado-xr (25.0.0+xr36) unstable; urgency=medium
+
+  * Include extended index finger geometry for Direct panel contact.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Fri, 18 Dec 2026 00:05:47 +0800
+
 monado-xr (25.0.0+xr35) unstable; urgency=medium
 
   * Expose live optical hand rays in the Direct desktop tracking space.
